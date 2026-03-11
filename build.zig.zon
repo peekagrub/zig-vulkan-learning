@@ -12,6 +12,10 @@
             .url = "git+https://github.com/KhronosGroup/Vulkan-Headers#74d8a6cb930c68ef617b202c3ff3c59d919e086b",
             .hash = "N-V-__8AAEmOPgKPg4A_E180o4enTnzBT1MuP4MdCTY4YCOR",
         },
+        .SDL2 = .{
+            .url = "git+https://github.com/ikskuh/sdl.zig#a7e95b5fcc5b0d68921c148778609d2fe248c3d8",
+            .hash = "SDL2-0.0.0-yMCQivWqBABTfB8opAADsLCGxxu20vijLBW2hHdpTR-L",
+        },
     },
     .paths = .{
         "build.zig",

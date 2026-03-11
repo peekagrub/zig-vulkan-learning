@@ -1,4 +1,5 @@
 const std = @import("std");
+const sdl = @import("SDL2");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -11,12 +12,17 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
         }),
+        .use_llvm = true,
     });
 
     const vulkan = b.dependency("vulkan", .{
         .registry = b.dependency("vulkan_headers", .{}).path("registry/vk.xml"),
     }).module("vulkan-zig");
     exe.root_module.addImport("vulkan", vulkan);
+
+    const sdk = sdl.init(b, .{ .dep_name = "SDL2" });
+    sdk.link(exe, .dynamic, sdl.Library.SDL2);
+    exe.root_module.addImport("sdl2", sdk.getWrapperModuleVulkan(vulkan));
 
     b.installArtifact(exe);
 
