@@ -11,12 +11,28 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
         }),
+        .use_llvm = true,
     });
 
     const vulkan = b.dependency("vulkan", .{
         .registry = b.dependency("vulkan_headers", .{}).path("registry/vk.xml"),
     }).module("vulkan-zig");
     exe.root_module.addImport("vulkan", vulkan);
+
+    const zglfw = b.dependency("zglfw", .{
+        .target = target,
+        .optimize = optimize,
+        .import_vulkan = true,
+        .shared = true,
+    });
+
+    const zglfw_mod = zglfw.module("root");
+    zglfw_mod.addImport("vulkan", vulkan);
+    exe.root_module.addImport("glfw", zglfw_mod);
+
+    if (target.result.os.tag != .emscripten) {
+        exe.root_module.linkLibrary(zglfw.artifact("glfw"));
+    }
 
     b.installArtifact(exe);
 
