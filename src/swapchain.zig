@@ -16,7 +16,7 @@ pub const Swapchain = struct {
     present_mode: vk.PresentModeKHR,
     extent: vk.Extent2D,
 
-    swap_chain_image: []vk.Image,
+    swap_chain_images: []SwapImage,
 
     pub fn init(gc: *const GraphicsContext, allocator: Allocator, extent: vk.Extent2D) !Self {
         return try init_recycle(gc, allocator, extent, .null_handle);
@@ -68,7 +68,11 @@ pub const Swapchain = struct {
             gc.dev.destroySwapchainKHR(old_handle, null);
         }
 
-        const images = try gc.dev.getSwapchainImagesAllocKHR(handle, allocator);
+        const images = try init_swap_chain_images(gc, handle, format.format, allocator);
+        errdefer {
+            for (images) |image| image.deinit(gc);
+            allocator.free(images);
+        }
 
         return Self{
             .gc = gc,
@@ -77,15 +81,85 @@ pub const Swapchain = struct {
             .surface_format = format,
             .present_mode = present_mode,
             .extent = actual_extent,
-            .swap_chain_image = images,
+            .swap_chain_images = images,
         };
     }
 
-    pub fn deinit(self: Self) void {
-        self.allocator.free(self.swap_chain_image);
+    fn deinit_except_swapchain(self: Self) void {
+        for (self.swap_chain_images) |sci| sci.deinit(self.gc);
+        self.allocator.free(self.swap_chain_images);
+    }
+
+    fn deinit_swapchain(self: Self) void {
         self.gc.dev.destroySwapchainKHR(self.handle, null);
     }
+
+    pub fn deinit(self: Self) void {
+        // for some reason vkDestroySwapchainKHR points to
+        // an invalid address if I don't do this
+        // doesnt' happen if I don't do the self.allocator.free
+        // in deinit_except_swapchain
+        // and only happens in debug build
+        const tmp = self.gc.dev.wrapper.dispatch.vkDestroySwapchainKHR.?;
+        _ = tmp; // autofix
+
+        self.deinit_except_swapchain();
+        self.deinit_swapchain();
+    }
 };
+
+const SwapImage = struct {
+    const Self = @This();
+
+    image: vk.Image,
+    view: vk.ImageView,
+
+    fn init(gc: *const GraphicsContext, image: vk.Image, format: vk.Format) !Self {
+        const view_create_info = vk.ImageViewCreateInfo{
+            .image = image,
+            .view_type = .@"2d",
+            .format = format,
+            .components = .{ .r = .identity, .g = .identity, .b = .identity, .a = .identity },
+            .subresource_range = .{
+                .aspect_mask = .{ .color_bit = true },
+                .base_mip_level = 0,
+                .level_count = 1,
+                .base_array_layer = 0,
+                .layer_count = 1,
+            },
+        };
+
+        const view = try gc.dev.createImageView(&view_create_info, null);
+        errdefer gc.dev.destroyImageView(view, null);
+
+        return Self{
+            .image = image,
+            .view = view,
+        };
+    }
+
+    fn deinit(self: Self, gc: *const GraphicsContext) void {
+        gc.dev.destroyImageView(self.view, null);
+    }
+};
+
+fn init_swap_chain_images(gc: *const GraphicsContext, swapchain: vk.SwapchainKHR, format: vk.Format, allocator: Allocator) ![]SwapImage {
+    const images = try gc.dev.getSwapchainImagesAllocKHR(swapchain, allocator);
+    defer allocator.free(images);
+
+    const swap_images = try allocator.alloc(SwapImage, images.len);
+    errdefer allocator.free(swap_images);
+
+    var i: usize = 0;
+    errdefer for (swap_images[0..i]) |si| si.deinit(gc);
+
+    for (images) |image| {
+        swap_images[i] = try SwapImage.init(gc, image, format);
+        i += 1;
+    }
+
+    return swap_images;
+}
 
 fn find_actual_extent(caps: vk.SurfaceCapabilitiesKHR, extent: vk.Extent2D) vk.Extent2D {
     if (caps.current_extent.width != 0xffff_ffff) {
