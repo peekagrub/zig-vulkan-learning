@@ -3,6 +3,8 @@ const vk = @import("vulkan");
 const glfw = @import("glfw");
 const builtin = @import("builtin");
 
+const Swapchain = @import("swapchain.zig").Swapchain;
+
 const Allocator = std.mem.Allocator;
 
 const BaseWrapper = vk.BaseWrapper;
@@ -16,8 +18,9 @@ const WIDTH: c_int = 800;
 const HEIGHT: c_int = 600;
 
 const required_validation_layers = [_][*:0]const u8{"VK_LAYER_KHRONOS_validation"};
+const required_device_extension = [_][*:0]const u8{vk.extensions.khr_swapchain.name};
 
-pub const TriangleApp = struct {
+pub const GraphicsContext = struct {
     const Self = @This();
 
     allocator: Allocator,
@@ -32,8 +35,10 @@ pub const TriangleApp = struct {
     props: vk.PhysicalDeviceProperties,
 
     dev: Device,
-    graphics_queue: vk.Queue,
-    present_queue: vk.Queue,
+    graphics_queue: Queue,
+    present_queue: Queue,
+
+    swapchain: Swapchain,
 
     pub fn init(allocator: Allocator) !Self {
         var self: Self = undefined;
@@ -47,15 +52,22 @@ pub const TriangleApp = struct {
         return self;
     }
 
-    pub fn deinit(self: *Self) void {
+    pub fn deinit(self: *const Self) void {
         self.deinit_vulkan();
         self.deinit_window();
     }
 
-    pub fn run(self: *Self) !void {
-        while (!self.window.shouldClose()) {
-            glfw.pollEvents();
-        }
+    pub fn get_device_name(self: *const Self) []const u8 {
+        return std.mem.sliceTo(&self.props.device_name, 0);
+    }
+
+    pub fn get_window_size(self: *const Self) vk.Extent2D {
+        const framebuf_size = self.window.getFramebufferSize();
+
+        return vk.Extent2D{
+            .width = @intCast(framebuf_size[0]),
+            .height = @intCast(framebuf_size[1]),
+        };
     }
 
     fn init_window(self: *Self) !void {
@@ -140,8 +152,8 @@ pub const TriangleApp = struct {
         self.dev = Device.init(dev, vkd);
         errdefer self.dev.destroyDevice(null);
 
-        self.graphics_queue = self.dev.getDeviceQueue(canidate.queues.graphics_family, 0);
-        self.present_queue = self.dev.getDeviceQueue(canidate.queues.present_family, 0);
+        self.graphics_queue = Queue.init(self.dev, canidate.queues.graphics_family);
+        self.present_queue = Queue.init(self.dev, canidate.queues.present_family);
     }
 
     fn deinit_window(self: *const Self) void {
@@ -159,6 +171,18 @@ pub const TriangleApp = struct {
 
         self.allocator.destroy(self.dev.wrapper);
         self.allocator.destroy(self.instance.wrapper);
+    }
+};
+
+const Queue = struct {
+    handle: vk.Queue,
+    family: u32,
+
+    fn init(dev: Device, family: u32) Queue {
+        return .{
+            .handle = dev.getDeviceQueue(family, 0),
+            .family = family,
+        };
     }
 };
 
@@ -237,6 +261,8 @@ fn init_device(instance: Instance, canidate: DeviceCanidate) !vk.Device {
         .p_enabled_features = &device_features,
         .enabled_layer_count = if (comptime builtin.mode == .Debug) required_validation_layers.len else 0,
         .pp_enabled_layer_names = if (comptime builtin.mode == .Debug) @ptrCast(&required_validation_layers) else null,
+        .enabled_extension_count = required_device_extension.len,
+        .pp_enabled_extension_names = @ptrCast(&required_device_extension),
     };
 
     return try instance.createDevice(canidate.pdev, &create_info, null);
@@ -258,6 +284,14 @@ fn pick_physical_device(instance: Instance, surface: vk.SurfaceKHR, allocator: A
 fn is_device_suitable(instance: Instance, pdev: vk.PhysicalDevice, surface: vk.SurfaceKHR, allocator: Allocator) !?DeviceCanidate {
     const props = instance.getPhysicalDeviceProperties(pdev);
 
+    if (!try check_device_extension_support(instance, pdev, allocator)) {
+        return null;
+    }
+
+    if (!try check_surface_support(instance, pdev, surface)) {
+        return null;
+    }
+
     if (try find_queue_families(instance, pdev, surface, allocator)) |allocation| {
         return DeviceCanidate{
             .pdev = pdev,
@@ -267,6 +301,40 @@ fn is_device_suitable(instance: Instance, pdev: vk.PhysicalDevice, surface: vk.S
     }
 
     return null;
+}
+
+fn check_device_extension_support(instance: Instance, pdev: vk.PhysicalDevice, allocator: Allocator) !bool {
+    const available_extensions = try instance.enumerateDeviceExtensionPropertiesAlloc(pdev, null, allocator);
+    defer allocator.free(available_extensions);
+
+    for (required_device_extension) |req_extension| {
+        var extension_found = false;
+
+        for (available_extensions) |extension| {
+            const extension_name = std.mem.sliceTo(&extension.extension_name, 0);
+
+            extension_found = std.mem.eql(u8, std.mem.span(req_extension), extension_name);
+            if (extension_found) {
+                break;
+            }
+        }
+
+        if (!extension_found) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+fn check_surface_support(instance: Instance, pdev: vk.PhysicalDevice, surface: vk.SurfaceKHR) !bool {
+    var format_count: u32 = undefined;
+    _ = try instance.getPhysicalDeviceSurfaceFormatsKHR(pdev, surface, &format_count, null);
+
+    var present_mode_count: u32 = undefined;
+    _ = try instance.getPhysicalDeviceSurfacePresentModesKHR(pdev, surface, &present_mode_count, null);
+
+    return format_count > 0 and present_mode_count > 0;
 }
 
 fn find_queue_families(instance: Instance, pdev: vk.PhysicalDevice, surface: vk.SurfaceKHR, allocator: Allocator) !?QueueAllocation {
