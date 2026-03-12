@@ -27,11 +27,13 @@ pub const TriangleApp = struct {
 
     instance: Instance,
     debug_messenger: vk.DebugUtilsMessengerEXT,
+    surface: vk.SurfaceKHR,
     pdev: vk.PhysicalDevice,
     props: vk.PhysicalDeviceProperties,
 
     dev: Device,
     graphics_queue: vk.Queue,
+    present_queue: vk.Queue,
 
     pub fn init(allocator: Allocator) !Self {
         var self: Self = undefined;
@@ -65,11 +67,6 @@ pub const TriangleApp = struct {
     }
 
     fn init_vulkan(self: *Self) !void {
-        try self.create_vulkan_instance();
-        try self.pick_device();
-    }
-
-    fn create_vulkan_instance(self: *Self) !void {
         self.vkb = BaseWrapper.load(glfw.getInstanceProcAddress);
 
         const debug_create_info = vk.DebugUtilsMessengerCreateInfoEXT{
@@ -126,10 +123,11 @@ pub const TriangleApp = struct {
         if (comptime builtin.mode == .Debug) {
             self.debug_messenger = try self.instance.createDebugUtilsMessengerEXT(&debug_create_info, null);
         }
-    }
 
-    fn pick_device(self: *Self) !void {
-        const canidate = try pick_physical_device(self.instance, self.allocator);
+        try glfw.createWindowSurface(self.instance.handle, self.window, null, &self.surface);
+        errdefer self.instance.destroySurfaceKHR(self.surface, null);
+
+        const canidate = try pick_physical_device(self.instance, self.surface, self.allocator);
         self.pdev = canidate.pdev;
         self.props = canidate.props;
 
@@ -143,6 +141,7 @@ pub const TriangleApp = struct {
         errdefer self.dev.destroyDevice(null);
 
         self.graphics_queue = self.dev.getDeviceQueue(canidate.queues.graphics_family, 0);
+        self.present_queue = self.dev.getDeviceQueue(canidate.queues.present_family, 0);
     }
 
     fn deinit_window(self: *const Self) void {
@@ -155,6 +154,7 @@ pub const TriangleApp = struct {
         if (comptime builtin.mode == .Debug) {
             self.instance.destroyDebugUtilsMessengerEXT(self.debug_messenger, null);
         }
+        self.instance.destroySurfaceKHR(self.surface, null);
         self.instance.destroyInstance(null);
 
         self.allocator.destroy(self.dev.wrapper);
@@ -210,6 +210,7 @@ const DeviceCanidate = struct {
 
 const QueueAllocation = struct {
     graphics_family: u32,
+    present_family: u32,
 };
 
 fn init_device(instance: Instance, canidate: DeviceCanidate) !vk.Device {
@@ -221,13 +222,18 @@ fn init_device(instance: Instance, canidate: DeviceCanidate) !vk.Device {
             .queue_count = 1,
             .p_queue_priorities = &priority,
         },
+        .{
+            .queue_family_index = canidate.queues.present_family,
+            .queue_count = 1,
+            .p_queue_priorities = &priority,
+        },
     };
 
     const device_features = vk.PhysicalDeviceFeatures{};
 
     const create_info = vk.DeviceCreateInfo{
         .p_queue_create_infos = &queue_create_info,
-        .queue_create_info_count = 1,
+        .queue_create_info_count = if (canidate.queues.graphics_family == canidate.queues.present_family) 1 else 2,
         .p_enabled_features = &device_features,
         .enabled_layer_count = if (comptime builtin.mode == .Debug) required_validation_layers.len else 0,
         .pp_enabled_layer_names = if (comptime builtin.mode == .Debug) @ptrCast(&required_validation_layers) else null,
@@ -236,12 +242,12 @@ fn init_device(instance: Instance, canidate: DeviceCanidate) !vk.Device {
     return try instance.createDevice(canidate.pdev, &create_info, null);
 }
 
-fn pick_physical_device(instance: Instance, allocator: Allocator) !DeviceCanidate {
+fn pick_physical_device(instance: Instance, surface: vk.SurfaceKHR, allocator: Allocator) !DeviceCanidate {
     const pdevs = try instance.enumeratePhysicalDevicesAlloc(allocator);
     defer allocator.free(pdevs);
 
     for (pdevs) |pdev| {
-        if (try is_device_suitable(instance, pdev, allocator)) |canidate| {
+        if (try is_device_suitable(instance, pdev, surface, allocator)) |canidate| {
             return canidate;
         }
     }
@@ -249,10 +255,10 @@ fn pick_physical_device(instance: Instance, allocator: Allocator) !DeviceCanidat
     return error.NoSuitableDevice;
 }
 
-fn is_device_suitable(instance: Instance, pdev: vk.PhysicalDevice, allocator: Allocator) !?DeviceCanidate {
+fn is_device_suitable(instance: Instance, pdev: vk.PhysicalDevice, surface: vk.SurfaceKHR, allocator: Allocator) !?DeviceCanidate {
     const props = instance.getPhysicalDeviceProperties(pdev);
 
-    if (try find_queue_families(instance, pdev, allocator)) |allocation| {
+    if (try find_queue_families(instance, pdev, surface, allocator)) |allocation| {
         return DeviceCanidate{
             .pdev = pdev,
             .props = props,
@@ -263,24 +269,29 @@ fn is_device_suitable(instance: Instance, pdev: vk.PhysicalDevice, allocator: Al
     return null;
 }
 
-fn find_queue_families(instance: Instance, pdev: vk.PhysicalDevice, allocator: Allocator) !?QueueAllocation {
+fn find_queue_families(instance: Instance, pdev: vk.PhysicalDevice, surface: vk.SurfaceKHR, allocator: Allocator) !?QueueAllocation {
     const families = try instance.getPhysicalDeviceQueueFamilyPropertiesAlloc(pdev, allocator);
     defer allocator.free(families);
 
     var graphics_family: ?u32 = null;
+    var present_family: ?u32 = null;
 
     for (families, 0..) |properties, i| {
         const family: u32 = @intCast(i);
 
-        if (properties.queue_flags.graphics_bit) {
+        if (graphics_family == null and properties.queue_flags.graphics_bit) {
             graphics_family = family;
-            break;
+        }
+
+        if (present_family == null and try instance.getPhysicalDeviceSurfaceSupportKHR(pdev, family, surface) == .true) {
+            present_family = family;
         }
     }
 
-    if (graphics_family != null) {
+    if (graphics_family != null and present_family != null) {
         return QueueAllocation{
             .graphics_family = graphics_family.?,
+            .present_family = present_family.?,
         };
     }
 
@@ -297,13 +308,13 @@ fn debug_utils_messenger_callback(
     const message: [*c]const u8 = if (callback_data) |cb_data| cb_data.p_message else "NO MESSAGE";
 
     if (severity.verbose_bit_ext) {
-        std.log.debug("[{s}]. Message:\n\t{s}\n", .{ type_str, message });
+        std.log.debug("[{s}] Message:\n\t{s}\n", .{ type_str, message });
     } else if (severity.warning_bit_ext) {
-        std.log.warn("[{s}]. Message:\n\t{s}\n", .{ type_str, message });
+        std.log.warn("[{s}] Message:\n\t{s}\n", .{ type_str, message });
     } else if (severity.error_bit_ext) {
-        std.log.err("[{s}]. Message:\n\t{s}\n", .{ type_str, message });
+        std.log.err("[{s}] Message:\n\t{s}\n", .{ type_str, message });
     } else {
-        std.log.info("[{s}]. Message:\n\t{s}\n", .{ type_str, message });
+        std.log.info("[{s}] Message:\n\t{s}\n", .{ type_str, message });
     }
 
     return .false;
