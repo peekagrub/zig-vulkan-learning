@@ -90,20 +90,9 @@ pub const Swapchain = struct {
         self.allocator.free(self.swap_chain_images);
     }
 
-    fn deinit_swapchain(self: Self) void {
-        self.gc.dev.destroySwapchainKHR(self.handle, null);
-    }
-
     pub fn deinit(self: Self) void {
-        // for some reason vkDestroySwapchainKHR points to
-        // an invalid address if I don't do this
-        // doesnt' happen if I don't do the self.allocator.free
-        // in deinit_except_swapchain and only happens in debug build
-        const tmp = self.gc.dev.wrapper.dispatch.vkDestroySwapchainKHR.?;
-        _ = tmp; // autofix
-
         self.deinit_except_swapchain();
-        self.deinit_swapchain();
+        self.gc.dev.destroySwapchainKHR(self.handle, null);
     }
 };
 
