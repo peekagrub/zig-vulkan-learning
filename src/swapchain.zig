@@ -98,8 +98,7 @@ pub const Swapchain = struct {
         // for some reason vkDestroySwapchainKHR points to
         // an invalid address if I don't do this
         // doesnt' happen if I don't do the self.allocator.free
-        // in deinit_except_swapchain
-        // and only happens in debug build
+        // in deinit_except_swapchain and only happens in debug build
         const tmp = self.gc.dev.wrapper.dispatch.vkDestroySwapchainKHR.?;
         _ = tmp; // autofix
 

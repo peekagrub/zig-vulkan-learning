@@ -34,6 +34,8 @@ pub fn build(b: *std.Build) void {
         exe.root_module.linkLibrary(zglfw.artifact("glfw"));
     }
 
+    compile_shaders(b, exe.root_module);
+
     b.installArtifact(exe);
 
     const run_step = b.step("run", "Run the app");
@@ -44,4 +46,28 @@ pub fn build(b: *std.Build) void {
     if (b.args) |args| {
         run_cmd.addArgs(args);
     }
+}
+
+fn compile_shaders(b: *std.Build, mod: *std.Build.Module) void {
+    const vert_cmd = b.addSystemCommand(&.{
+        "glslc",
+        "--target-env=vulkan1.0",
+        "-o",
+    });
+    const vert_spv = vert_cmd.addOutputFileArg("vert.spv");
+    vert_cmd.addFileArg(b.path("src/shaders/shader.vert"));
+    mod.addAnonymousImport("vertex_shader", .{
+        .root_source_file = vert_spv,
+    });
+
+    const frag_cmd = b.addSystemCommand(&.{
+        "glslc",
+        "--target-env=vulkan1.0",
+        "-o",
+    });
+    const frag_spv = frag_cmd.addOutputFileArg("frag.spv");
+    frag_cmd.addFileArg(b.path("src/shaders/shader.frag"));
+    mod.addAnonymousImport("fragment_shader", .{
+        .root_source_file = frag_spv,
+    });
 }
