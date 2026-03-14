@@ -1,13 +1,15 @@
 const std = @import("std");
 const vk = @import("vulkan");
+
 const GraphicsContext = @import("graphics_context.zig").GraphicsContext;
+const Pipeline = @import("pipeline.zig").Pipeline;
+const Buffers = @import("buffers.zig").Buffers;
 
 const Allocator = std.mem.Allocator;
 
 pub const Swapchain = struct {
     const Self = @This();
 
-    gc: *const GraphicsContext,
     allocator: Allocator,
 
     handle: vk.SwapchainKHR,
@@ -17,6 +19,10 @@ pub const Swapchain = struct {
     extent: vk.Extent2D,
 
     swap_chain_images: []SwapImage,
+
+    image_available_semaphore: vk.Semaphore,
+    render_finished_semaphore: vk.Semaphore,
+    in_flight_fence: vk.Fence,
 
     pub fn init(gc: *const GraphicsContext, allocator: Allocator, extent: vk.Extent2D) !Self {
         return try init_recycle(gc, allocator, extent, .null_handle);
@@ -50,7 +56,7 @@ pub const Swapchain = struct {
             .image_color_space = format.color_space,
             .image_extent = actual_extent,
             .image_array_layers = 1,
-            .image_usage = .{ .color_attachment_bit = true },
+            .image_usage = .{ .color_attachment_bit = true, .transfer_dst_bit = true },
             .image_sharing_mode = sharing_mode,
             .queue_family_index_count = qfi.len,
             .p_queue_family_indices = &qfi,
@@ -74,25 +80,72 @@ pub const Swapchain = struct {
             allocator.free(images);
         }
 
+        const image_available_semaphore = try gc.dev.createSemaphore(&.{}, null);
+        const render_finished_semaphore = try gc.dev.createSemaphore(&.{}, null);
+
+        const in_flight_fence = try gc.dev.createFence(&vk.FenceCreateInfo{
+            .flags = .{ .signaled_bit = true },
+        }, null);
+
         return Self{
-            .gc = gc,
             .allocator = allocator,
             .handle = handle,
             .surface_format = format,
             .present_mode = present_mode,
             .extent = actual_extent,
             .swap_chain_images = images,
+            .image_available_semaphore = image_available_semaphore,
+            .render_finished_semaphore = render_finished_semaphore,
+            .in_flight_fence = in_flight_fence,
         };
     }
 
-    fn deinit_except_swapchain(self: Self) void {
-        for (self.swap_chain_images) |sci| sci.deinit(self.gc);
+    fn deinit_except_swapchain(self: Self, gc: *const GraphicsContext) void {
+        gc.dev.destroyFence(self.in_flight_fence, null);
+        gc.dev.destroySemaphore(self.render_finished_semaphore, null);
+        gc.dev.destroySemaphore(self.image_available_semaphore, null);
+
+        for (self.swap_chain_images) |sci| sci.deinit(gc);
         self.allocator.free(self.swap_chain_images);
     }
 
-    pub fn deinit(self: Self) void {
-        self.deinit_except_swapchain();
-        self.gc.dev.destroySwapchainKHR(self.handle, null);
+    pub fn deinit(self: Self, gc: *const GraphicsContext) void {
+        self.deinit_except_swapchain(gc);
+
+        gc.dev.destroySwapchainKHR(self.handle, null);
+    }
+
+    pub fn present(self: Self, gc: *const GraphicsContext, pipeline: Pipeline, buffers: Buffers) !void {
+        _ = try gc.dev.waitForFences(1, @ptrCast(&self.in_flight_fence), .true, std.math.maxInt(u64));
+        try gc.dev.resetFences(1, @ptrCast(&self.in_flight_fence));
+
+        const result = try gc.dev.acquireNextImageKHR(self.handle, std.math.maxInt(u64), self.image_available_semaphore, .null_handle);
+        try buffers.record_command_buffer(result.image_index, gc, self, pipeline);
+
+        const wait_stage = vk.PipelineStageFlags{ .color_attachment_output_bit = true };
+
+        const submit_info = vk.SubmitInfo{
+            .wait_semaphore_count = 1,
+            .p_wait_semaphores = @ptrCast(&self.image_available_semaphore),
+            .p_wait_dst_stage_mask = @ptrCast(&wait_stage),
+            .command_buffer_count = 1,
+            .p_command_buffers = @ptrCast(&buffers.command_buffer),
+            .signal_semaphore_count = 1,
+            .p_signal_semaphores = @ptrCast(&self.render_finished_semaphore),
+        };
+
+        try gc.dev.queueSubmit(gc.graphics_queue.handle, 1, @ptrCast(&submit_info), self.in_flight_fence);
+
+        const present_info = vk.PresentInfoKHR{
+            .wait_semaphore_count = 1,
+            .p_wait_semaphores = @ptrCast(&self.render_finished_semaphore),
+            .swapchain_count = 1,
+            .p_swapchains = @ptrCast(&self.handle),
+            .p_image_indices = @ptrCast(&result.image_index),
+            .p_results = null,
+        };
+
+        _ = try gc.dev.queuePresentKHR(gc.present_queue.handle, @ptrCast(&present_info));
     }
 };
 
@@ -171,9 +224,13 @@ fn find_surface_format(gc: *const GraphicsContext, allocator: Allocator) !vk.Sur
 
     for (surface_formats) |format| {
         if (std.meta.eql(preferred, format)) {
+            std.log.debug("Found preferred format\n", .{});
+
             return preferred;
         }
     }
+
+    std.log.debug("Found this format instead: {}\n", .{surface_formats[0]});
 
     return surface_formats[0];
 }

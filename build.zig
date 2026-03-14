@@ -40,6 +40,7 @@ pub fn build(b: *std.Build) void {
 
     const run_step = b.step("run", "Run the app");
     const run_cmd = b.addRunArtifact(exe);
+    run_cmd.step.dependOn(b.getInstallStep());
 
     run_step.dependOn(&run_cmd.step);
 
@@ -51,7 +52,7 @@ pub fn build(b: *std.Build) void {
 fn compile_shaders(b: *std.Build, mod: *std.Build.Module) void {
     const vert_cmd = b.addSystemCommand(&.{
         "glslc",
-        "--target-env=vulkan1.0",
+        "--target-env=vulkan1.2",
         "-o",
     });
     const vert_spv = vert_cmd.addOutputFileArg("vert.spv");
@@ -62,7 +63,7 @@ fn compile_shaders(b: *std.Build, mod: *std.Build.Module) void {
 
     const frag_cmd = b.addSystemCommand(&.{
         "glslc",
-        "--target-env=vulkan1.0",
+        "--target-env=vulkan1.2",
         "-o",
     });
     const frag_spv = frag_cmd.addOutputFileArg("frag.spv");

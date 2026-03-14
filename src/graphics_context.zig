@@ -3,8 +3,6 @@ const vk = @import("vulkan");
 const glfw = @import("glfw");
 const builtin = @import("builtin");
 
-const Swapchain = @import("swapchain.zig").Swapchain;
-
 const Allocator = std.mem.Allocator;
 
 const BaseWrapper = vk.BaseWrapper;
@@ -38,8 +36,6 @@ pub const GraphicsContext = struct {
     graphics_queue: Queue,
     present_queue: Queue,
 
-    swapchain: Swapchain,
-
     pub fn init(allocator: Allocator) !Self {
         var self: Self = undefined;
         self.allocator = allocator;
@@ -72,6 +68,12 @@ pub const GraphicsContext = struct {
 
     fn init_window(self: *Self) !void {
         try glfw.init();
+
+        if (!glfw.isVulkanSupported()) {
+            std.log.err("GLFW count not find libvulkan", .{});
+            return error.NoVulkan;
+        }
+
         glfw.windowHint(.client_api, .no_api);
         glfw.windowHint(.resizable, false);
 
@@ -111,7 +113,7 @@ pub const GraphicsContext = struct {
             .application_version = @bitCast(vk.makeApiVersion(0, 1, 0, 0)),
             .p_engine_name = "No Engine",
             .engine_version = @bitCast(vk.makeApiVersion(0, 1, 0, 0)),
-            .api_version = @bitCast(vk.API_VERSION_1_0),
+            .api_version = @bitCast(vk.API_VERSION_1_2),
         };
 
         const create_info = vk.InstanceCreateInfo{

@@ -11,5 +11,5 @@ pub fn main() !void {
 
     std.log.info("[Device] {s}\n", .{app.gc.get_device_name()});
 
-    // try app.run();
+    try app.run();
 }
