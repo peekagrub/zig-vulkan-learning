@@ -39,10 +39,27 @@ pub const TriangleApp = struct {
     }
 
     pub fn run(self: TriangleApp) !void {
-        while (!self.gc.window.shouldClose()) {
+        var buffer: [256]u8 = undefined;
+
+        var timer = try std.time.Timer.start();
+        var stdout = std.fs.File.stdout().writer(&buffer);
+
+        var i: u16 = 0;
+
+        while (!self.gc.window.shouldClose()) : (i += 1) {
+            if (i >= 1000) {
+                const duration_ns = timer.lap();
+                const fps: f64 = @as(f64, @floatFromInt(i)) / (@as(f64, @floatFromInt(duration_ns)) / std.time.ns_per_s);
+                try stdout.interface.print("\u{1b}[2KFPS: {d}\r", .{fps});
+                i = 0;
+            }
+
             glfw.pollEvents();
             try self.swapchain.present(&self.gc, self.pipeline, self.buffers);
         }
+
+        try stdout.interface.writeByte('\n');
+        try stdout.interface.flush();
     }
 
     fn draw(self: TriangleApp) !void {
