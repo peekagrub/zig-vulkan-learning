@@ -49,7 +49,7 @@ pub fn build(b: *std.Build) void {
     }
 }
 
-fn compile_shaders(b: *std.Build, mod: *std.Build.Module) void {
+fn compile_shaders(b: *std.Build, module: *std.Build.Module) void {
     const vert_cmd = b.addSystemCommand(&.{
         "glslc",
         "--target-env=vulkan1.2",
@@ -57,7 +57,7 @@ fn compile_shaders(b: *std.Build, mod: *std.Build.Module) void {
     });
     const vert_spv = vert_cmd.addOutputFileArg("vert.spv");
     vert_cmd.addFileArg(b.path("src/shaders/shader.vert"));
-    mod.addAnonymousImport("vertex_shader", .{
+    module.addAnonymousImport("vertex_shader", .{
         .root_source_file = vert_spv,
     });
 
@@ -68,7 +68,7 @@ fn compile_shaders(b: *std.Build, mod: *std.Build.Module) void {
     });
     const frag_spv = frag_cmd.addOutputFileArg("frag.spv");
     frag_cmd.addFileArg(b.path("src/shaders/shader.frag"));
-    mod.addAnonymousImport("fragment_shader", .{
+    module.addAnonymousImport("fragment_shader", .{
         .root_source_file = frag_spv,
     });
 }
