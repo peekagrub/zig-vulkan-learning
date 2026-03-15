@@ -8,15 +8,12 @@ const Buffers = @import("buffers.zig").Buffers;
 const Allocator = std.mem.Allocator;
 
 pub const Swapchain = struct {
-    const Self = @This();
-
     allocator: Allocator,
-
-    handle: vk.SwapchainKHR,
 
     surface_format: vk.SurfaceFormatKHR,
     present_mode: vk.PresentModeKHR,
     extent: vk.Extent2D,
+    handle: vk.SwapchainKHR,
 
     swap_chain_images: []SwapImage,
 
@@ -24,15 +21,18 @@ pub const Swapchain = struct {
     render_finished_semaphore: vk.Semaphore,
     in_flight_fence: vk.Fence,
 
-    pub fn init(gc: *const GraphicsContext, allocator: Allocator, extent: vk.Extent2D) !Self {
-        return try init_recycle(gc, allocator, extent, .null_handle);
+    pub fn init(gc: *const GraphicsContext, allocator: Allocator, extent: vk.Extent2D) !Swapchain {
+        return try initRecycle(gc, allocator, extent, .null_handle);
     }
 
-    pub fn init_recycle(gc: *const GraphicsContext, allocator: Allocator, extent: vk.Extent2D, old_handle: vk.SwapchainKHR) !Self {
+    pub fn initRecycle(gc: *const GraphicsContext, allocator: Allocator, extent: vk.Extent2D, old_handle: vk.SwapchainKHR) !Swapchain {
         const caps = try gc.instance.getPhysicalDeviceSurfaceCapabilitiesKHR(gc.pdev, gc.surface);
         const actual_extent = find_actual_extent(caps, extent);
+        if (actual_extent.width == 0 or actual_extent.height == 0) {
+            return error.InvalidSurfaceDimensions;
+        }
 
-        const format = try find_surface_format(gc, allocator);
+        const surface_format = try find_surface_format(gc, allocator);
         const present_mode = try find_present_mode(gc, allocator);
 
         const image_count = blk: {
@@ -49,11 +49,11 @@ pub const Swapchain = struct {
         else
             .exclusive;
 
-        const create_info = vk.SwapchainCreateInfoKHR{
+        const handle = try gc.dev.createSwapchainKHR(&.{
             .surface = gc.surface,
             .min_image_count = image_count,
-            .image_format = format.format,
-            .image_color_space = format.color_space,
+            .image_format = surface_format.format,
+            .image_color_space = surface_format.color_space,
             .image_extent = actual_extent,
             .image_array_layers = 1,
             .image_usage = .{ .color_attachment_bit = true, .transfer_dst_bit = true },
@@ -65,19 +65,17 @@ pub const Swapchain = struct {
             .present_mode = present_mode,
             .clipped = .true,
             .old_swapchain = old_handle,
-        };
-
-        const handle = try gc.dev.createSwapchainKHR(&create_info, null);
+        }, null);
         errdefer gc.dev.destroySwapchainKHR(handle, null);
 
         if (old_handle != .null_handle) {
             gc.dev.destroySwapchainKHR(old_handle, null);
         }
 
-        const images = try init_swap_chain_images(gc, handle, format.format, allocator);
+        const swap_images = try init_swapchain_images(gc, handle, surface_format.format, allocator);
         errdefer {
-            for (images) |image| image.deinit(gc);
-            allocator.free(images);
+            for (swap_images) |si| si.deinit(gc);
+            allocator.free(swap_images);
         }
 
         const image_available_semaphore = try gc.dev.createSemaphore(&.{}, null);
@@ -87,35 +85,36 @@ pub const Swapchain = struct {
             .flags = .{ .signaled_bit = true },
         }, null);
 
-        return Self{
+        return Swapchain{
             .allocator = allocator,
-            .handle = handle,
-            .surface_format = format,
+            .surface_format = surface_format,
             .present_mode = present_mode,
             .extent = actual_extent,
-            .swap_chain_images = images,
+            .handle = handle,
+            .swap_chain_images = swap_images,
             .image_available_semaphore = image_available_semaphore,
             .render_finished_semaphore = render_finished_semaphore,
             .in_flight_fence = in_flight_fence,
         };
     }
 
-    fn deinit_except_swapchain(self: Self, gc: *const GraphicsContext) void {
+    fn deinit_except_swapchain(self: Swapchain, gc: *const GraphicsContext) void {
+        for (self.swap_chain_images) |si| si.deinit(gc);
+        self.allocator.free(self.swap_chain_images);
+
         gc.dev.destroyFence(self.in_flight_fence, null);
         gc.dev.destroySemaphore(self.render_finished_semaphore, null);
         gc.dev.destroySemaphore(self.image_available_semaphore, null);
-
-        for (self.swap_chain_images) |sci| sci.deinit(gc);
-        self.allocator.free(self.swap_chain_images);
     }
 
-    pub fn deinit(self: Self, gc: *const GraphicsContext) void {
+    pub fn deinit(self: Swapchain, gc: *const GraphicsContext) void {
+        // if we have no swapchain none of these should exist and we can just return
+        if (self.handle == .null_handle) return;
         self.deinit_except_swapchain(gc);
-
         gc.dev.destroySwapchainKHR(self.handle, null);
     }
 
-    pub fn present(self: Self, gc: *const GraphicsContext, pipeline: Pipeline, buffers: Buffers) !void {
+    pub fn present(self: Swapchain, gc: *const GraphicsContext, pipeline: Pipeline, buffers: Buffers) !void {
         _ = try gc.dev.waitForFences(1, @ptrCast(&self.in_flight_fence), .true, std.math.maxInt(u64));
         try gc.dev.resetFences(1, @ptrCast(&self.in_flight_fence));
 
@@ -150,13 +149,11 @@ pub const Swapchain = struct {
 };
 
 const SwapImage = struct {
-    const Self = @This();
-
     image: vk.Image,
     view: vk.ImageView,
 
-    fn init(gc: *const GraphicsContext, image: vk.Image, format: vk.Format) !Self {
-        const view_create_info = vk.ImageViewCreateInfo{
+    fn init(gc: *const GraphicsContext, image: vk.Image, format: vk.Format) !SwapImage {
+        const view = try gc.dev.createImageView(&.{
             .image = image,
             .view_type = .@"2d",
             .format = format,
@@ -168,23 +165,21 @@ const SwapImage = struct {
                 .base_array_layer = 0,
                 .layer_count = 1,
             },
-        };
-
-        const view = try gc.dev.createImageView(&view_create_info, null);
+        }, null);
         errdefer gc.dev.destroyImageView(view, null);
 
-        return Self{
+        return SwapImage{
             .image = image,
             .view = view,
         };
     }
 
-    fn deinit(self: Self, gc: *const GraphicsContext) void {
+    fn deinit(self: SwapImage, gc: *const GraphicsContext) void {
         gc.dev.destroyImageView(self.view, null);
     }
 };
 
-fn init_swap_chain_images(gc: *const GraphicsContext, swapchain: vk.SwapchainKHR, format: vk.Format, allocator: Allocator) ![]SwapImage {
+fn init_swapchain_images(gc: *const GraphicsContext, swapchain: vk.SwapchainKHR, format: vk.Format, allocator: Allocator) ![]SwapImage {
     const images = try gc.dev.getSwapchainImagesAllocKHR(swapchain, allocator);
     defer allocator.free(images);
 
@@ -224,13 +219,9 @@ fn find_surface_format(gc: *const GraphicsContext, allocator: Allocator) !vk.Sur
 
     for (surface_formats) |format| {
         if (std.meta.eql(preferred, format)) {
-            std.log.debug("Found preferred format\n", .{});
-
             return preferred;
         }
     }
-
-    std.log.debug("Found this format instead: {}\n", .{surface_formats[0]});
 
     return surface_formats[0];
 }

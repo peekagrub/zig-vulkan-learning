@@ -10,8 +10,6 @@ const Buffers = @import("buffers.zig").Buffers;
 const Allocator = std.mem.Allocator;
 
 pub const TriangleApp = struct {
-    const Self = @This();
-
     allocator: Allocator,
 
     gc: GraphicsContext,
@@ -19,8 +17,8 @@ pub const TriangleApp = struct {
     pipeline: Pipeline,
     buffers: Buffers,
 
-    pub fn init(allocator: Allocator) !Self {
-        var self: Self = undefined;
+    pub fn init(allocator: Allocator) !TriangleApp {
+        var self: TriangleApp = undefined;
         self.allocator = allocator;
 
         self.gc = try GraphicsContext.init(allocator);
@@ -31,7 +29,7 @@ pub const TriangleApp = struct {
         return self;
     }
 
-    pub fn deinit(self: Self) void {
+    pub fn deinit(self: TriangleApp) void {
         self.gc.dev.deviceWaitIdle() catch {};
 
         self.buffers.deinit(&self.gc);
@@ -40,14 +38,14 @@ pub const TriangleApp = struct {
         self.gc.deinit();
     }
 
-    pub fn run(self: Self) !void {
+    pub fn run(self: TriangleApp) !void {
         while (!self.gc.window.shouldClose()) {
             glfw.pollEvents();
             try self.swapchain.present(&self.gc, self.pipeline, self.buffers);
         }
     }
 
-    fn draw(self: Self) !void {
+    fn draw(self: TriangleApp) !void {
         _ = try self.gc.dev.waitForFences(1, @ptrCast(&self.swapchain.in_flight_fence), .true, std.math.maxInt(u64));
         try self.gc.dev.resetFences(1, @ptrCast(&self.swapchain.in_flight_fence));
 
