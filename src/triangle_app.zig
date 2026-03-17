@@ -24,7 +24,7 @@ pub const TriangleApp = struct {
         self.gc = try GraphicsContext.init(allocator);
         self.swapchain = try Swapchain.init(&self.gc, allocator, self.gc.get_window_size());
         self.pipeline = try Pipeline.init(&self.gc, self.swapchain);
-        self.buffers = try Buffers.init(&self.gc, self.swapchain, self.pipeline, allocator);
+        self.buffers = try Buffers.init(&self.gc, self.swapchain, allocator);
 
         return self;
     }
@@ -38,61 +38,47 @@ pub const TriangleApp = struct {
         self.gc.deinit();
     }
 
-    pub fn run(self: TriangleApp) !void {
+    pub fn run(self: *TriangleApp) !void {
         var buffer: [256]u8 = undefined;
 
         var timer = try std.time.Timer.start();
         var stdout = std.fs.File.stdout().writer(&buffer);
+        _ = try stdout.interface.write("\u{1b}[?25l");
+        defer _ = stdout.interface.write("\u{1b}[?25h") catch {};
 
-        var i: u16 = 0;
+        var frame_counter: u64 = 0;
 
-        while (!self.gc.window.shouldClose()) : (i += 1) {
-            if (i >= 1000) {
-                const duration_ns = timer.lap();
-                const fps: f64 = @as(f64, @floatFromInt(i)) / (@as(f64, @floatFromInt(duration_ns)) / std.time.ns_per_s);
-                try stdout.interface.print("\u{1b}[2KFPS: {d}\r", .{fps});
-                i = 0;
+        var state: Swapchain.PresentState = .optimal;
+        var old_extent = self.gc.get_window_size();
+
+        while (!self.gc.window.shouldClose()) : (frame_counter += 1) {
+            const current_extent = self.gc.get_window_size();
+
+            if (state == .suboptimal or old_extent.width != current_extent.width or old_extent.height != current_extent.height) {
+                @branchHint(.unlikely);
+                try self.gc.dev.deviceWaitIdle();
+
+                old_extent = current_extent;
+                try self.swapchain.recreate(&self.gc);
+                try self.buffers.recreate(&self.gc, self.swapchain, self.pipeline);
             }
 
+            state = self.swapchain.present(&self.gc, self.pipeline, self.buffers) catch |err| switch (err) {
+                error.OutOfDateKHR => .suboptimal,
+                else => |narrow| return narrow,
+            };
             glfw.pollEvents();
-            try self.swapchain.present(&self.gc, self.pipeline, self.buffers);
+
+            if (frame_counter & 0x7f == 0) {
+                const duration_ns: f64 = @floatFromInt(timer.lap());
+                const fps: f64 = @as(f64, @floatFromInt(frame_counter)) / (duration_ns / std.time.ns_per_s);
+                try stdout.interface.print("FPS: {d:.3}\r", .{fps});
+
+                frame_counter = 0;
+            }
         }
 
         try stdout.interface.writeByte('\n');
         try stdout.interface.flush();
-    }
-
-    fn draw(self: TriangleApp) !void {
-        _ = try self.gc.dev.waitForFences(1, @ptrCast(&self.swapchain.in_flight_fence), .true, std.math.maxInt(u64));
-        try self.gc.dev.resetFences(1, @ptrCast(&self.swapchain.in_flight_fence));
-
-        const result = try self.gc.dev.acquireNextImageKHR(self.swapchain.handle, std.math.maxInt(u64), self.swapchain.image_available_semaphore, .null_handle);
-
-        try self.buffers.record_command_buffer(result.image_index, &self.gc, self.swapchain, self.pipeline);
-
-        const wait_stage = vk.PipelineStageFlags{ .color_attachment_output_bit = true };
-
-        const submit_info = vk.SubmitInfo{
-            .wait_semaphore_count = 1,
-            .p_wait_semaphores = @ptrCast(&self.swapchain.image_available_semaphore),
-            .p_wait_dst_stage_mask = @ptrCast(&wait_stage),
-            .command_buffer_count = 1,
-            .p_command_buffers = @ptrCast(&self.buffers.command_buffer),
-            .signal_semaphore_count = 1,
-            .p_signal_semaphores = @ptrCast(&self.swapchain.render_finished_semaphore),
-        };
-
-        try self.gc.dev.queueSubmit(self.gc.graphics_queue.handle, 1, @ptrCast(&submit_info), self.swapchain.in_flight_fence);
-
-        const present_info = vk.PresentInfoKHR{
-            .wait_semaphore_count = 1,
-            .p_wait_semaphores = @ptrCast(&self.swapchain.render_finished_semaphore),
-            .swapchain_count = 1,
-            .p_swapchains = @ptrCast(&self.swapchain.handle),
-            .p_image_indices = @ptrCast(&result.image_index),
-            .p_results = null,
-        };
-
-        _ = try self.gc.dev.queuePresentKHR(self.gc.present_queue.handle, @ptrCast(&present_info));
     }
 };
