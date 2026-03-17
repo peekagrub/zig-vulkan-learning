@@ -12,6 +12,8 @@ const DeviceWrapper = vk.DeviceWrapper;
 const Instance = vk.InstanceProxy;
 const Device = vk.DeviceProxy;
 
+const use_validation: bool = builtin.mode == .Debug or builtin.mode == .ReleaseSafe;
+
 const width: c_int = 800;
 const height: c_int = 600;
 
@@ -74,7 +76,6 @@ pub const GraphicsContext = struct {
         }
 
         glfw.windowHint(.client_api, .no_api);
-        glfw.windowHint(.resizable, false);
 
         self.window = try glfw.Window.create(width, height, "Vulkan", null, null);
     }
@@ -98,7 +99,7 @@ pub const GraphicsContext = struct {
             .p_user_data = null,
         };
 
-        if (comptime builtin.mode == .Debug) {
+        if (use_validation) {
             if (!try check_validation_layers(&self.vkb, self.allocator)) {
                 return error.LayerNotPresent;
             }
@@ -116,13 +117,13 @@ pub const GraphicsContext = struct {
         };
 
         const create_info = vk.InstanceCreateInfo{
-            .p_next = if (comptime builtin.mode == .Debug) &debug_create_info else null,
+            .p_next = if (use_validation) &debug_create_info else null,
             .flags = .{ .enumerate_portability_bit_khr = true },
             .p_application_info = &app_info,
             .enabled_extension_count = @intCast(extension_names.items.len),
             .pp_enabled_extension_names = extension_names.items.ptr,
-            .enabled_layer_count = if (comptime builtin.mode == .Debug) required_validation_layers.len else 0,
-            .pp_enabled_layer_names = if (comptime builtin.mode == .Debug) @ptrCast(&required_validation_layers) else null,
+            .enabled_layer_count = if (use_validation) required_validation_layers.len else 0,
+            .pp_enabled_layer_names = if (use_validation) @ptrCast(&required_validation_layers) else null,
         };
 
         const instance = try self.vkb.createInstance(&create_info, null);
@@ -133,7 +134,7 @@ pub const GraphicsContext = struct {
         self.instance = Instance.init(instance, vki);
         errdefer self.instance.destroyInstance(null);
 
-        if (comptime builtin.mode == .Debug) {
+        if (use_validation) {
             self.debug_messenger = try self.instance.createDebugUtilsMessengerEXT(&debug_create_info, null);
         }
 
@@ -164,7 +165,7 @@ pub const GraphicsContext = struct {
 
     fn deinit_vulkan(self: GraphicsContext) void {
         self.dev.destroyDevice(null);
-        if (comptime builtin.mode == .Debug) {
+        if (use_validation) {
             self.instance.destroyDebugUtilsMessengerEXT(self.debug_messenger, null);
         }
         self.instance.destroySurfaceKHR(self.surface, null);
@@ -190,7 +191,7 @@ const Queue = struct {
 fn get_required_extensions(allocator: Allocator) !std.ArrayList([*:0]const u8) {
     var extension_names: std.ArrayList([*:0]const u8) = .empty;
 
-    if (comptime builtin.mode == .Debug) {
+    if (use_validation) {
         try extension_names.append(allocator, vk.extensions.ext_debug_utils.name);
     }
 
@@ -252,8 +253,8 @@ fn init_device(instance: Instance, candidate: DeviceCandidate) !vk.Device {
         .p_queue_create_infos = &queue_create_info,
         .queue_create_info_count = if (candidate.queues.graphics_family == candidate.queues.present_family) 1 else 2,
         .p_enabled_features = &device_features,
-        .enabled_layer_count = if (comptime builtin.mode == .Debug) required_validation_layers.len else 0,
-        .pp_enabled_layer_names = if (comptime builtin.mode == .Debug) @ptrCast(&required_validation_layers) else null,
+        .enabled_layer_count = if (use_validation) required_validation_layers.len else 0,
+        .pp_enabled_layer_names = if (use_validation) @ptrCast(&required_validation_layers) else null,
         .enabled_extension_count = required_device_extensions.len,
         .pp_enabled_extension_names = @ptrCast(&required_device_extensions),
     };
@@ -369,13 +370,13 @@ fn debug_utils_messenger_callback(
     const message: [*c]const u8 = if (callback_data) |cb_data| cb_data.p_message else "NO MESSAGE";
 
     if (severity.verbose_bit_ext) {
-        std.log.debug("[{s}] Message:\n\t{s}\n", .{ type_str, message });
+        std.log.debug("[{s}] Message:\n{s}\n", .{ type_str, message });
     } else if (severity.warning_bit_ext) {
-        std.log.warn("[{s}] Message:\n\t{s}\n", .{ type_str, message });
+        std.log.warn("[{s}] Message:\n{s}\n", .{ type_str, message });
     } else if (severity.error_bit_ext) {
-        std.log.err("[{s}] Message:\n\t{s}\n", .{ type_str, message });
+        std.log.err("[{s}] Message:\n{s}\n", .{ type_str, message });
     } else {
-        std.log.info("[{s}] Message:\n\t{s}\n", .{ type_str, message });
+        std.log.info("[{s}] Message:\n{s}\n", .{ type_str, message });
     }
 
     return .false;
