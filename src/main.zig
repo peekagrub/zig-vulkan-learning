@@ -6,7 +6,7 @@ pub fn main() !void {
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
-    const app = try TriangleApp.init(allocator);
+    var app = try TriangleApp.init(allocator);
     defer app.deinit();
 
     std.log.info("[Device] {s}\n", .{app.gc.get_device_name()});
