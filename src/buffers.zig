@@ -12,10 +12,43 @@ pub const Buffers = struct {
 
     framebuffers: []vk.Framebuffer,
     command_pool: vk.CommandPool,
-    command_buffer: vk.CommandBuffer,
+    command_buffers: []vk.CommandBuffer,
 
-    pub fn init(gc: *const GraphicsContext, swapchain: Swapchain, pipeline: Pipeline, allocator: Allocator) !Buffers {
-        const framebuffers = try allocator.alloc(vk.Framebuffer, swapchain.swap_chain_images.len);
+    pub fn init(
+        gc: *const GraphicsContext,
+        swapchain: Swapchain,
+        pipeline: Pipeline,
+        allocator: Allocator,
+    ) !Buffers {
+        const framebuffers = try init_framebuffers(gc, swapchain, pipeline, allocator);
+        errdefer {
+            for (framebuffers) |framebuf| gc.dev.destroyFramebuffer(framebuf, null);
+            allocator.free(framebuffers);
+        }
+
+        const command_pool = try gc.dev.createCommandPool(&vk.CommandPoolCreateInfo{
+            .flags = .{ .reset_command_buffer_bit = true },
+            .queue_family_index = gc.graphics_queue.family,
+        }, null);
+        errdefer gc.dev.destroyCommandPool(command_pool, null);
+
+        const command_buffers = try init_command_buffers(framebuffers, command_pool, gc, allocator);
+
+        return Buffers{
+            .allocator = allocator,
+            .framebuffers = framebuffers,
+            .command_pool = command_pool,
+            .command_buffers = command_buffers,
+        };
+    }
+
+    fn init_framebuffers(
+        gc: *const GraphicsContext,
+        swapchain: Swapchain,
+        pipeline: Pipeline,
+        allocator: Allocator,
+    ) ![]vk.Framebuffer {
+        const framebuffers = try allocator.alloc(vk.Framebuffer, swapchain.swap_images.len);
         errdefer allocator.free(framebuffers);
 
         var i: usize = 0;
@@ -25,7 +58,7 @@ pub const Buffers = struct {
             fb.* = try gc.dev.createFramebuffer(&vk.FramebufferCreateInfo{
                 .render_pass = pipeline.render_pass,
                 .attachment_count = 1,
-                .p_attachments = @ptrCast(&swapchain.swap_chain_images[i].view),
+                .p_attachments = @ptrCast(&swapchain.swap_images[i].view),
                 .width = swapchain.extent.width,
                 .height = swapchain.extent.height,
                 .layers = 1,
@@ -34,38 +67,59 @@ pub const Buffers = struct {
             i += 1;
         }
 
-        const command_pool = try gc.dev.createCommandPool(&vk.CommandPoolCreateInfo{
-            .flags = .{ .reset_command_buffer_bit = true },
-            .queue_family_index = gc.graphics_queue.family,
-        }, null);
-        errdefer gc.dev.destroyCommandPool(command_pool, null);
+        return framebuffers;
+    }
 
-        var command_buffer: vk.CommandBuffer = undefined;
+    fn init_command_buffers(
+        framebuffers: []vk.Framebuffer,
+        command_pool: vk.CommandPool,
+        gc: *const GraphicsContext,
+        allocator: Allocator,
+    ) ![]vk.CommandBuffer {
+        const command_buffers = try allocator.alloc(vk.CommandBuffer, framebuffers.len);
 
         _ = try gc.dev.allocateCommandBuffers(&vk.CommandBufferAllocateInfo{
             .command_pool = command_pool,
             .level = .primary,
-            .command_buffer_count = 1,
-        }, @ptrCast(&command_buffer));
+            .command_buffer_count = @intCast(command_buffers.len),
+        }, command_buffers.ptr);
 
-        return Buffers{
-            .allocator = allocator,
-            .framebuffers = framebuffers,
-            .command_pool = command_pool,
-            .command_buffer = command_buffer,
-        };
+        return command_buffers;
     }
 
     pub fn deinit(self: Buffers, gc: *const GraphicsContext) void {
-        gc.dev.freeCommandBuffers(self.command_pool, 1, @ptrCast(&self.command_buffer));
+        self.deinit_command_buffers(gc);
         gc.dev.destroyCommandPool(self.command_pool, null);
-        for (self.framebuffers) |fb| gc.dev.destroyFramebuffer(fb, null);
+        self.deinit_framebuffers(gc);
+    }
 
+    fn deinit_framebuffers(self: Buffers, gc: *const GraphicsContext) void {
+        for (self.framebuffers) |fb| gc.dev.destroyFramebuffer(fb, null);
         self.allocator.free(self.framebuffers);
     }
 
-    pub fn record_command_buffer(self: Buffers, image_index: usize, gc: *const GraphicsContext, swapchain: Swapchain, pipeline: Pipeline) !void {
-        _ = try gc.dev.resetCommandBuffer(self.command_buffer, .{});
+    fn deinit_command_buffers(self: Buffers, gc: *const GraphicsContext) void {
+        gc.dev.freeCommandBuffers(self.command_pool, @intCast(self.command_buffers.len), self.command_buffers.ptr);
+        self.allocator.free(self.command_buffers);
+    }
+
+    pub fn recreate(self: *Buffers, gc: *const GraphicsContext, swapchain: Swapchain, pipeline: Pipeline) !void {
+        self.deinit_command_buffers(gc);
+        self.deinit_framebuffers(gc);
+        self.framebuffers = try init_framebuffers(gc, swapchain, pipeline, self.allocator);
+        self.command_buffers = try init_command_buffers(
+            self.framebuffers,
+            self.command_pool,
+            gc,
+            self.allocator,
+        );
+    }
+
+    pub fn record_command_buffer(self: Buffers, image_index: usize, frame_index: usize, gc: *const GraphicsContext, swapchain: Swapchain, pipeline: Pipeline) !void {
+        const cmdbuf = self.command_buffers[frame_index];
+        const framebuf = self.framebuffers[image_index];
+
+        _ = try gc.dev.resetCommandBuffer(cmdbuf, .{});
 
         const clear = vk.ClearValue{
             .color = .{ .float_32 = .{ 0, 0, 0, 1 } },
@@ -85,29 +139,29 @@ pub const Buffers = struct {
             .extent = swapchain.extent,
         };
 
-        try gc.dev.beginCommandBuffer(self.command_buffer, &.{});
+        try gc.dev.beginCommandBuffer(cmdbuf, &.{});
 
         const render_area = vk.Rect2D{
             .offset = .{ .x = 0, .y = 0 },
             .extent = swapchain.extent,
         };
 
-        gc.dev.cmdBeginRenderPass(self.command_buffer, &.{
+        gc.dev.cmdBeginRenderPass(cmdbuf, &.{
             .render_pass = pipeline.render_pass,
-            .framebuffer = self.framebuffers[image_index],
+            .framebuffer = framebuf,
             .render_area = render_area,
             .clear_value_count = 1,
             .p_clear_values = @ptrCast(&clear),
         }, .@"inline");
 
-        gc.dev.cmdBindPipeline(self.command_buffer, .graphics, pipeline.handle);
+        gc.dev.cmdBindPipeline(cmdbuf, .graphics, pipeline.handle);
 
-        gc.dev.cmdSetViewport(self.command_buffer, 0, 1, @ptrCast(&viewport));
-        gc.dev.cmdSetScissor(self.command_buffer, 0, 1, @ptrCast(&scissor));
+        gc.dev.cmdSetViewport(cmdbuf, 0, 1, @ptrCast(&viewport));
+        gc.dev.cmdSetScissor(cmdbuf, 0, 1, @ptrCast(&scissor));
 
-        gc.dev.cmdDraw(self.command_buffer, 3, 1, 0, 0);
+        gc.dev.cmdDraw(cmdbuf, 3, 1, 0, 0);
 
-        gc.dev.cmdEndRenderPass(self.command_buffer);
-        try gc.dev.endCommandBuffer(self.command_buffer);
+        gc.dev.cmdEndRenderPass(cmdbuf);
+        try gc.dev.endCommandBuffer(cmdbuf);
     }
 };
