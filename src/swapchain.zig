@@ -154,7 +154,6 @@ pub const Swapchain = struct {
         const acquire_semaphore = self.acquire_semaphores[self.frame_index];
 
         _ = try gc.dev.waitForFences(1, @ptrCast(&frame_fence), .true, std.math.maxInt(u64));
-        try gc.dev.resetFences(1, @ptrCast(&frame_fence));
 
         const acquire_result = try gc.dev.acquireNextImageKHR(
             self.handle,
@@ -162,6 +161,12 @@ pub const Swapchain = struct {
             acquire_semaphore,
             .null_handle,
         );
+
+        if (acquire_result.result != .success) {
+            return .suboptimal;
+        }
+
+        try gc.dev.resetFences(1, @ptrCast(&frame_fence));
 
         const current = self.swap_images[acquire_result.image_index];
         const cmdbuf = buffers.command_buffers[acquire_result.image_index];
@@ -193,14 +198,7 @@ pub const Swapchain = struct {
         self.frame_index = (self.frame_index + 1) % frames_in_flight;
 
         return switch (present_result) {
-            .success => {
-                return switch (acquire_result.result) {
-                    .success => .optimal,
-                    .suboptimal_khr => .suboptimal,
-                    .not_ready => .suboptimal,
-                    else => unreachable,
-                };
-            },
+            .success => .optimal,
             .suboptimal_khr => .suboptimal,
             else => unreachable,
         };
