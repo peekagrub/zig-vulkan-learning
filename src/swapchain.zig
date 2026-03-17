@@ -149,10 +149,9 @@ pub const Swapchain = struct {
         };
     }
 
-    pub fn present(self: *Swapchain, gc: *const GraphicsContext, pipeline: Pipeline, buffers: Buffers) !PresentState {
+    pub fn present(self: *Swapchain, gc: *const GraphicsContext, buffers: Buffers) !PresentState {
         const frame_fence = self.frame_fences[self.frame_index];
         const acquire_semaphore = self.acquire_semaphores[self.frame_index];
-        const cmdbuf = buffers.command_buffers[self.frame_index];
 
         _ = try gc.dev.waitForFences(1, @ptrCast(&frame_fence), .true, std.math.maxInt(u64));
         try gc.dev.resetFences(1, @ptrCast(&frame_fence));
@@ -165,8 +164,7 @@ pub const Swapchain = struct {
         );
 
         const current = self.swap_images[acquire_result.image_index];
-
-        try buffers.record_command_buffer(acquire_result.image_index, self.frame_index, gc, self.*, pipeline);
+        const cmdbuf = buffers.command_buffers[acquire_result.image_index];
 
         const wait_stage = vk.PipelineStageFlags{ .color_attachment_output_bit = true };
         const submit_info = vk.SubmitInfo{

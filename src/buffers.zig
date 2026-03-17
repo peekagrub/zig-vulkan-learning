@@ -32,7 +32,14 @@ pub const Buffers = struct {
         }, null);
         errdefer gc.dev.destroyCommandPool(command_pool, null);
 
-        const command_buffers = try init_command_buffers(framebuffers, command_pool, gc, allocator);
+        const command_buffers = try init_command_buffers(
+            framebuffers,
+            command_pool,
+            gc,
+            swapchain,
+            pipeline,
+            allocator,
+        );
 
         return Buffers{
             .allocator = allocator,
@@ -74,6 +81,8 @@ pub const Buffers = struct {
         framebuffers: []vk.Framebuffer,
         command_pool: vk.CommandPool,
         gc: *const GraphicsContext,
+        swapchain: Swapchain,
+        pipeline: Pipeline,
         allocator: Allocator,
     ) ![]vk.CommandBuffer {
         const command_buffers = try allocator.alloc(vk.CommandBuffer, framebuffers.len);
@@ -83,6 +92,51 @@ pub const Buffers = struct {
             .level = .primary,
             .command_buffer_count = @intCast(command_buffers.len),
         }, command_buffers.ptr);
+
+        const clear = vk.ClearValue{
+            .color = .{ .float_32 = .{ 0, 0, 0, 1 } },
+        };
+
+        const viewport = vk.Viewport{
+            .x = 0,
+            .y = 0,
+            .width = @floatFromInt(swapchain.extent.width),
+            .height = @floatFromInt(swapchain.extent.height),
+            .min_depth = 0,
+            .max_depth = 1,
+        };
+
+        const scissor = vk.Rect2D{
+            .offset = .{ .x = 0, .y = 0 },
+            .extent = swapchain.extent,
+        };
+
+        for (command_buffers, framebuffers) |cmdbuf, framebuf| {
+            try gc.dev.beginCommandBuffer(cmdbuf, &.{});
+
+            const render_area = vk.Rect2D{
+                .offset = .{ .x = 0, .y = 0 },
+                .extent = swapchain.extent,
+            };
+
+            gc.dev.cmdBeginRenderPass(cmdbuf, &.{
+                .render_pass = pipeline.render_pass,
+                .framebuffer = framebuf,
+                .render_area = render_area,
+                .clear_value_count = 1,
+                .p_clear_values = @ptrCast(&clear),
+            }, .@"inline");
+
+            gc.dev.cmdBindPipeline(cmdbuf, .graphics, pipeline.handle);
+
+            gc.dev.cmdSetViewport(cmdbuf, 0, 1, @ptrCast(&viewport));
+            gc.dev.cmdSetScissor(cmdbuf, 0, 1, @ptrCast(&scissor));
+
+            gc.dev.cmdDraw(cmdbuf, 3, 1, 0, 0);
+
+            gc.dev.cmdEndRenderPass(cmdbuf);
+            try gc.dev.endCommandBuffer(cmdbuf);
+        }
 
         return command_buffers;
     }
@@ -111,57 +165,9 @@ pub const Buffers = struct {
             self.framebuffers,
             self.command_pool,
             gc,
+            swapchain,
+            pipeline,
             self.allocator,
         );
-    }
-
-    pub fn record_command_buffer(self: Buffers, image_index: usize, frame_index: usize, gc: *const GraphicsContext, swapchain: Swapchain, pipeline: Pipeline) !void {
-        const cmdbuf = self.command_buffers[frame_index];
-        const framebuf = self.framebuffers[image_index];
-
-        _ = try gc.dev.resetCommandBuffer(cmdbuf, .{});
-
-        const clear = vk.ClearValue{
-            .color = .{ .float_32 = .{ 0, 0, 0, 1 } },
-        };
-
-        const viewport = vk.Viewport{
-            .x = 0,
-            .y = 0,
-            .width = @floatFromInt(swapchain.extent.width),
-            .height = @floatFromInt(swapchain.extent.height),
-            .min_depth = 0,
-            .max_depth = 1,
-        };
-
-        const scissor = vk.Rect2D{
-            .offset = .{ .x = 0, .y = 0 },
-            .extent = swapchain.extent,
-        };
-
-        try gc.dev.beginCommandBuffer(cmdbuf, &.{});
-
-        const render_area = vk.Rect2D{
-            .offset = .{ .x = 0, .y = 0 },
-            .extent = swapchain.extent,
-        };
-
-        gc.dev.cmdBeginRenderPass(cmdbuf, &.{
-            .render_pass = pipeline.render_pass,
-            .framebuffer = framebuf,
-            .render_area = render_area,
-            .clear_value_count = 1,
-            .p_clear_values = @ptrCast(&clear),
-        }, .@"inline");
-
-        gc.dev.cmdBindPipeline(cmdbuf, .graphics, pipeline.handle);
-
-        gc.dev.cmdSetViewport(cmdbuf, 0, 1, @ptrCast(&viewport));
-        gc.dev.cmdSetScissor(cmdbuf, 0, 1, @ptrCast(&scissor));
-
-        gc.dev.cmdDraw(cmdbuf, 3, 1, 0, 0);
-
-        gc.dev.cmdEndRenderPass(cmdbuf);
-        try gc.dev.endCommandBuffer(cmdbuf);
     }
 };
