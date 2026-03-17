@@ -24,7 +24,7 @@ pub const TriangleApp = struct {
         self.gc = try GraphicsContext.init(allocator);
         self.swapchain = try Swapchain.init(&self.gc, allocator, self.gc.get_window_size());
         self.pipeline = try Pipeline.init(&self.gc, self.swapchain);
-        self.buffers = try Buffers.init(&self.gc, self.swapchain, allocator);
+        self.buffers = try Buffers.init(&self.gc, self.swapchain, self.pipeline, allocator);
 
         return self;
     }
@@ -54,16 +54,22 @@ pub const TriangleApp = struct {
         while (!self.gc.window.shouldClose()) : (frame_counter += 1) {
             const current_extent = self.gc.get_window_size();
 
+            if (current_extent.width == 0 or current_extent.height == 0) {
+                @branchHint(.unlikely);
+                glfw.pollEvents();
+                continue;
+            }
+
             if (state == .suboptimal or old_extent.width != current_extent.width or old_extent.height != current_extent.height) {
                 @branchHint(.unlikely);
-                try self.gc.dev.deviceWaitIdle();
+                try self.gc.wait_on_present_queue();
 
                 old_extent = current_extent;
                 try self.swapchain.recreate(&self.gc);
                 try self.buffers.recreate(&self.gc, self.swapchain, self.pipeline);
             }
 
-            state = self.swapchain.present(&self.gc, self.pipeline, self.buffers) catch |err| switch (err) {
+            state = self.swapchain.present(&self.gc, self.buffers) catch |err| switch (err) {
                 error.OutOfDateKHR => .suboptimal,
                 else => |narrow| return narrow,
             };

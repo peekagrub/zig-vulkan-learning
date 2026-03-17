@@ -67,6 +67,10 @@ pub const GraphicsContext = struct {
         };
     }
 
+    pub fn wait_on_present_queue(self: GraphicsContext) !void {
+        try self.dev.queueWaitIdle(self.present_queue.handle);
+    }
+
     fn init_window(self: *GraphicsContext) !void {
         try glfw.init();
 
