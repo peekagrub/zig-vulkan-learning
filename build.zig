@@ -35,7 +35,7 @@ pub fn build(b: *std.Build) void {
         exe.root_module.linkLibrary(zglfw.artifact("glfw"));
     }
 
-    compile_shaders(b, exe.root_module, use_zig_shaders);
+    compile_shaders(b, exe.root_module, optimize, use_zig_shaders);
 
     b.installArtifact(exe);
 
@@ -50,7 +50,7 @@ pub fn build(b: *std.Build) void {
     }
 }
 
-fn compile_shaders(b: *std.Build, module: *std.Build.Module, use_zig_shaders: bool) void {
+fn compile_shaders(b: *std.Build, module: *std.Build.Module, optimize: std.builtin.OptimizeMode, use_zig_shaders: bool) void {
     const spirv_obj = blk: {
         if (use_zig_shaders) {
             const spirv_target = b.resolveTargetQuery(.{
@@ -65,6 +65,7 @@ fn compile_shaders(b: *std.Build, module: *std.Build.Module, use_zig_shaders: bo
                 .root_module = b.createModule(.{
                     .root_source_file = b.path("src/shaders/vertex.zig"),
                     .target = spirv_target,
+                    .optimize = optimize,
                 }),
                 .use_llvm = false,
             });
@@ -74,6 +75,7 @@ fn compile_shaders(b: *std.Build, module: *std.Build.Module, use_zig_shaders: bo
                 .root_module = b.createModule(.{
                     .root_source_file = b.path("src/shaders/fragment.zig"),
                     .target = spirv_target,
+                    .optimize = optimize,
                 }),
                 .use_llvm = false,
             });
@@ -83,6 +85,13 @@ fn compile_shaders(b: *std.Build, module: *std.Build.Module, use_zig_shaders: bo
             const vert_cmd = b.addSystemCommand(&.{
                 "glslc",
                 "--target-env=vulkan1.2",
+                switch (optimize) {
+                    .ReleaseFast => "-O",
+                    .ReleaseSafe => "-O",
+                    .ReleaseSmall => "-Os",
+                    .Debug => "-O0",
+                },
+                "-fshader-stage=vert",
                 "-o",
             });
             const vert_spv = vert_cmd.addOutputFileArg("vert.spv");
@@ -91,6 +100,13 @@ fn compile_shaders(b: *std.Build, module: *std.Build.Module, use_zig_shaders: bo
             const frag_cmd = b.addSystemCommand(&.{
                 "glslc",
                 "--target-env=vulkan1.2",
+                switch (optimize) {
+                    .ReleaseFast => "-O",
+                    .ReleaseSafe => "-O",
+                    .ReleaseSmall => "-Os",
+                    .Debug => "-O0",
+                },
+                "-fshader-stage=frag",
                 "-o",
             });
             const frag_spv = frag_cmd.addOutputFileArg("frag.spv");
