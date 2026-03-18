@@ -54,6 +54,13 @@ pub const GraphicsContext = struct {
         self.deinit_window();
     }
 
+    pub fn allocate(self: *const GraphicsContext, requirements: vk.MemoryRequirements, flags: vk.MemoryPropertyFlags) !vk.DeviceMemory {
+        return try self.dev.allocateMemory(&vk.MemoryAllocateInfo{
+            .allocation_size = requirements.size,
+            .memory_type_index = try self.find_memory_type_index(requirements.memory_type_bits, flags),
+        }, null);
+    }
+
     pub fn get_device_name(self: *const GraphicsContext) []const u8 {
         return std.mem.sliceTo(&self.props.device_name, 0);
     }
@@ -69,6 +76,18 @@ pub const GraphicsContext = struct {
 
     pub fn wait_on_present_queue(self: GraphicsContext) !void {
         try self.dev.queueWaitIdle(self.present_queue.handle);
+    }
+
+    fn find_memory_type_index(self: *const GraphicsContext, memory_type_bits: u32, flags: vk.MemoryPropertyFlags) !u32 {
+        const mem_props = self.instance.getPhysicalDeviceMemoryProperties(self.pdev);
+
+        for (mem_props.memory_types[0..mem_props.memory_type_count], 0..) |mem_type, i| {
+            if (memory_type_bits & @as(u32, 1) << @truncate(i) != 0 and mem_type.property_flags.contains(flags)) {
+                return @truncate(i);
+            }
+        }
+
+        return error.NoSuitableMemoryType;
     }
 
     fn init_window(self: *GraphicsContext) !void {
