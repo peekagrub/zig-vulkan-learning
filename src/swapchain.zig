@@ -112,7 +112,7 @@ pub const Swapchain = struct {
         };
     }
 
-    fn wait_for_fences(self: Swapchain, gc: *const GraphicsContext) !void {
+    pub fn wait_for_fences(self: Swapchain, gc: *const GraphicsContext) !void {
         _ = try gc.dev.waitForFences(@intCast(self.frame_fences.len), self.frame_fences.ptr, .true, std.math.maxInt(u64));
     }
 

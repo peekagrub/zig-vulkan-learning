@@ -30,6 +30,7 @@ pub const TriangleApp = struct {
     }
 
     pub fn deinit(self: TriangleApp) void {
+        self.swapchain.wait_for_fences(&self.gc) catch {};
         self.gc.dev.deviceWaitIdle() catch {};
 
         self.buffers.deinit(&self.gc);
