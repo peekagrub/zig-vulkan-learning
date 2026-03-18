@@ -3,6 +3,7 @@ const vk = @import("vulkan");
 
 const GraphicsContext = @import("graphics_context.zig").GraphicsContext;
 const Swapchain = @import("swapchain.zig").Swapchain;
+const Vertex = @import("vertex.zig").Vertex;
 
 const vert_spv align(@alignOf(u32)) = @embedFile("vertex_shader").*;
 const frag_spv align(@alignOf(u32)) = @embedFile("fragment_shader").*;
@@ -89,10 +90,10 @@ pub const Pipeline = struct {
         };
 
         const pvisci = vk.PipelineVertexInputStateCreateInfo{
-            .vertex_binding_description_count = 0,
-            .p_vertex_binding_descriptions = null,
-            .vertex_attribute_description_count = 0,
-            .p_vertex_attribute_descriptions = null,
+            .vertex_binding_description_count = 1,
+            .p_vertex_binding_descriptions = @ptrCast(&Vertex.binding_description),
+            .vertex_attribute_description_count = @intCast(Vertex.attribute_description.len),
+            .p_vertex_attribute_descriptions = @ptrCast(&Vertex.attribute_description),
         };
 
         const piasci = vk.PipelineInputAssemblyStateCreateInfo{
