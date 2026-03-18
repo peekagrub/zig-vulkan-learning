@@ -76,7 +76,7 @@ pub const Pipeline = struct {
         }, null);
         defer gc.dev.destroyShaderModule(frag_mod, null);
 
-        const pssci = [_]vk.PipelineShaderStageCreateInfo{
+        const shader_stage_info = [_]vk.PipelineShaderStageCreateInfo{
             .{
                 .stage = .{ .vertex_bit = true },
                 .module = vert_mod,
@@ -89,24 +89,24 @@ pub const Pipeline = struct {
             },
         };
 
-        const pvisci = vk.PipelineVertexInputStateCreateInfo{
+        const vertex_input_info = vk.PipelineVertexInputStateCreateInfo{
             .vertex_binding_description_count = 1,
             .p_vertex_binding_descriptions = @ptrCast(&Vertex.binding_description),
             .vertex_attribute_description_count = @intCast(Vertex.attribute_description.len),
             .p_vertex_attribute_descriptions = @ptrCast(&Vertex.attribute_description),
         };
 
-        const piasci = vk.PipelineInputAssemblyStateCreateInfo{
+        const input_assembly_info = vk.PipelineInputAssemblyStateCreateInfo{
             .topology = .triangle_list,
             .primitive_restart_enable = .false,
         };
 
-        const pvsci = vk.PipelineViewportStateCreateInfo{
+        const viewport_state_info = vk.PipelineViewportStateCreateInfo{
             .viewport_count = 1,
             .scissor_count = 1,
         };
 
-        const prsci = vk.PipelineRasterizationStateCreateInfo{
+        const raster_state_info = vk.PipelineRasterizationStateCreateInfo{
             .depth_clamp_enable = .false,
             .rasterizer_discard_enable = .false,
             .polygon_mode = .fill,
@@ -119,7 +119,7 @@ pub const Pipeline = struct {
             .line_width = 1,
         };
 
-        const pmsci = vk.PipelineMultisampleStateCreateInfo{
+        const multisample_state_info = vk.PipelineMultisampleStateCreateInfo{
             .rasterization_samples = .{ .@"1_bit" = true },
             .sample_shading_enable = .false,
             .min_sample_shading = 1,
@@ -127,7 +127,7 @@ pub const Pipeline = struct {
             .alpha_to_one_enable = .false,
         };
 
-        const pcbas = vk.PipelineColorBlendAttachmentState{
+        const color_blend_state = vk.PipelineColorBlendAttachmentState{
             .blend_enable = .false,
             .src_color_blend_factor = .one,
             .dst_color_blend_factor = .zero,
@@ -138,19 +138,19 @@ pub const Pipeline = struct {
             .color_write_mask = .{ .r_bit = true, .g_bit = true, .b_bit = true, .a_bit = true },
         };
 
-        const pcbsci = vk.PipelineColorBlendStateCreateInfo{
+        const color_blend_state_info = vk.PipelineColorBlendStateCreateInfo{
             .logic_op_enable = .false,
             .logic_op = .copy,
             .attachment_count = 1,
-            .p_attachments = @ptrCast(&pcbas),
+            .p_attachments = @ptrCast(&color_blend_state),
             .blend_constants = [_]f32{ 0, 0, 0, 0 },
         };
 
-        const dynstate = [_]vk.DynamicState{ .viewport, .scissor };
-        const pdsci = vk.PipelineDynamicStateCreateInfo{
+        const dynamic_state = [_]vk.DynamicState{ .viewport, .scissor };
+        const dynamic_state_info = vk.PipelineDynamicStateCreateInfo{
             .flags = .{},
-            .dynamic_state_count = dynstate.len,
-            .p_dynamic_states = &dynstate,
+            .dynamic_state_count = dynamic_state.len,
+            .p_dynamic_states = &dynamic_state,
         };
 
         self.layout = try gc.dev.createPipelineLayout(&vk.PipelineLayoutCreateInfo{
@@ -158,19 +158,19 @@ pub const Pipeline = struct {
             .push_constant_range_count = 0,
         }, null);
 
-        const gpci = vk.GraphicsPipelineCreateInfo{
+        const pipeline_info = vk.GraphicsPipelineCreateInfo{
             .flags = .{},
-            .stage_count = @intCast(pssci.len),
-            .p_stages = &pssci,
-            .p_vertex_input_state = &pvisci,
-            .p_input_assembly_state = &piasci,
+            .stage_count = @intCast(shader_stage_info.len),
+            .p_stages = &shader_stage_info,
+            .p_vertex_input_state = &vertex_input_info,
+            .p_input_assembly_state = &input_assembly_info,
             .p_tessellation_state = null,
-            .p_viewport_state = &pvsci,
-            .p_rasterization_state = &prsci,
-            .p_multisample_state = &pmsci,
+            .p_viewport_state = &viewport_state_info,
+            .p_rasterization_state = &raster_state_info,
+            .p_multisample_state = &multisample_state_info,
             .p_depth_stencil_state = null,
-            .p_color_blend_state = &pcbsci,
-            .p_dynamic_state = &pdsci,
+            .p_color_blend_state = &color_blend_state_info,
+            .p_dynamic_state = &dynamic_state_info,
             .layout = self.layout,
             .render_pass = self.render_pass,
             .subpass = 0,
@@ -181,7 +181,7 @@ pub const Pipeline = struct {
         _ = try gc.dev.createGraphicsPipelines(
             .null_handle,
             1,
-            @ptrCast(&gpci),
+            @ptrCast(&pipeline_info),
             null,
             @ptrCast(&self.handle),
         );
