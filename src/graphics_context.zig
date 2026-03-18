@@ -34,6 +34,7 @@ pub const GraphicsContext = struct {
 
     dev: Device,
     graphics_queue: Queue,
+    transfer_queue: Queue,
     present_queue: Queue,
 
     pub fn init(allocator: Allocator) !GraphicsContext {
@@ -168,7 +169,7 @@ pub const GraphicsContext = struct {
         self.pdev = candidate.pdev;
         self.props = candidate.props;
 
-        const dev = try init_device(self.instance, candidate);
+        const dev = try init_device(self.instance, candidate, self.allocator);
 
         const vkd = try self.allocator.create(DeviceWrapper);
         errdefer self.allocator.destroy(vkd);
@@ -178,6 +179,7 @@ pub const GraphicsContext = struct {
         errdefer self.dev.destroyDevice(null);
 
         self.graphics_queue = Queue.init(self.dev, candidate.queues.graphics_family);
+        self.transfer_queue = Queue.init(self.dev, candidate.queues.transfer_family);
         self.present_queue = Queue.init(self.dev, candidate.queues.present_family);
     }
 
@@ -251,30 +253,43 @@ const DeviceCandidate = struct {
 
 const QueueAllocation = struct {
     graphics_family: u32,
+    transfer_family: u32,
     present_family: u32,
 };
 
-fn init_device(instance: Instance, candidate: DeviceCandidate) !vk.Device {
+fn init_device(instance: Instance, candidate: DeviceCandidate, allocator: Allocator) !vk.Device {
     const priority = [_]f32{1.0};
 
-    const queue_create_info = [_]vk.DeviceQueueCreateInfo{
-        .{
-            .queue_family_index = candidate.queues.graphics_family,
-            .queue_count = 1,
-            .p_queue_priorities = &priority,
-        },
-        .{
-            .queue_family_index = candidate.queues.present_family,
-            .queue_count = 1,
-            .p_queue_priorities = &priority,
-        },
-    };
+    var queue_create_info: std.AutoArrayHashMap(vk.DeviceQueueCreateInfo, void) = .init(allocator);
+    defer queue_create_info.deinit();
+    try queue_create_info.ensureTotalCapacity(3);
+
+    queue_create_info.putAssumeCapacity(.{
+        .s_type = .device_queue_create_info,
+        .queue_family_index = candidate.queues.graphics_family,
+        .queue_count = 1,
+        .p_queue_priorities = &priority,
+    }, {});
+    queue_create_info.putAssumeCapacity(.{
+        .s_type = .device_queue_create_info,
+        .queue_family_index = candidate.queues.transfer_family,
+        .queue_count = 1,
+        .p_queue_priorities = &priority,
+    }, {});
+    queue_create_info.putAssumeCapacity(.{
+        .s_type = .device_queue_create_info,
+        .queue_family_index = candidate.queues.present_family,
+        .queue_count = 1,
+        .p_queue_priorities = &priority,
+    }, {});
+
+    const keys = queue_create_info.keys();
 
     const device_features = vk.PhysicalDeviceFeatures{};
 
     const create_info = vk.DeviceCreateInfo{
-        .p_queue_create_infos = &queue_create_info,
-        .queue_create_info_count = if (candidate.queues.graphics_family == candidate.queues.present_family) 1 else 2,
+        .p_queue_create_infos = @ptrCast(keys),
+        .queue_create_info_count = @intCast(keys.len),
         .p_enabled_features = &device_features,
         .enabled_layer_count = if (use_validation) required_validation_layers.len else 0,
         .pp_enabled_layer_names = if (use_validation) @ptrCast(&required_validation_layers) else null,
@@ -359,6 +374,7 @@ fn find_queue_families(instance: Instance, pdev: vk.PhysicalDevice, surface: vk.
     defer allocator.free(families);
 
     var graphics_family: ?u32 = null;
+    var transfer_family: ?u32 = null;
     var present_family: ?u32 = null;
 
     for (families, 0..) |properties, i| {
@@ -366,6 +382,8 @@ fn find_queue_families(instance: Instance, pdev: vk.PhysicalDevice, surface: vk.
 
         if (graphics_family == null and properties.queue_flags.graphics_bit) {
             graphics_family = family;
+        } else if (transfer_family == null and (properties.queue_flags.transfer_bit or properties.queue_flags.compute_bit or properties.queue_flags.graphics_bit)) {
+            transfer_family = family;
         }
 
         if (present_family == null and try instance.getPhysicalDeviceSurfaceSupportKHR(pdev, family, surface) == .true) {
@@ -376,6 +394,7 @@ fn find_queue_families(instance: Instance, pdev: vk.PhysicalDevice, surface: vk.
     if (graphics_family != null and present_family != null) {
         return QueueAllocation{
             .graphics_family = graphics_family.?,
+            .transfer_family = if (transfer_family) |trans| trans else graphics_family.?,
             .present_family = present_family.?,
         };
     }
