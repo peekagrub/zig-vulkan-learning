@@ -69,7 +69,7 @@ pub const TriangleApp = struct {
                 try self.buffers.recreate(&self.gc, self.swapchain, self.pipeline);
             }
 
-            state = self.swapchain.present(&self.gc, self.buffers) catch |err| switch (err) {
+            state = self.swapchain.present(&self.gc, self.buffers, self.pipeline) catch |err| switch (err) {
                 error.OutOfDateKHR => .suboptimal,
                 else => |narrow| return narrow,
             };
