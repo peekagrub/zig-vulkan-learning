@@ -10,10 +10,12 @@ const Allocator = std.mem.Allocator;
 
 const frames_in_flight = @import("swapchain.zig").frames_in_flight;
 const vertices = [_]Vertex{
-    .{ .pos = .{ 0, -0.5 }, .color = .{ 1, 0, 0 } },
-    .{ .pos = .{ 0.5, 0.5 }, .color = .{ 0, 1, 0 } },
-    .{ .pos = .{ -0.5, 0.5 }, .color = .{ 0, 0, 1 } },
+    .{ .pos = .{ -0.5, -0.5 }, .color = .{ 1, 0, 0 } },
+    .{ .pos = .{ 0.5, -0.5 }, .color = .{ 0, 1, 0 } },
+    .{ .pos = .{ 0.5, 0.5 }, .color = .{ 0, 0, 1 } },
+    .{ .pos = .{ -0.5, 0.5 }, .color = .{ 1, 1, 1 } },
 };
+const indices = [_]u16{ 0, 1, 2, 2, 3, 0 };
 
 pub const Buffers = struct {
     allocator: Allocator,
@@ -22,6 +24,7 @@ pub const Buffers = struct {
     graphics_command_pool: vk.CommandPool,
     transfer_command_pool: vk.CommandPool,
     vertex_buffer: Buffer,
+    index_buffer: Buffer,
     graphics_command_buffers: []vk.CommandBuffer,
 
     pub fn init(
@@ -48,6 +51,7 @@ pub const Buffers = struct {
         }, null);
 
         const vertex_buffer = try init_vertex_buffer(transfer_command_pool, gc, allocator);
+        const index_buffer = try init_index_buffer(transfer_command_pool, gc, allocator);
 
         const command_buffers = try init_command_buffers(frames_in_flight, graphics_command_pool, gc, allocator);
 
@@ -57,6 +61,7 @@ pub const Buffers = struct {
             .graphics_command_pool = graphics_command_pool,
             .transfer_command_pool = transfer_command_pool,
             .vertex_buffer = vertex_buffer,
+            .index_buffer = index_buffer,
             .graphics_command_buffers = command_buffers,
         };
     }
@@ -90,7 +95,7 @@ pub const Buffers = struct {
     }
 
     fn init_vertex_buffer(transfer_pool: vk.CommandPool, gc: *const GraphicsContext, allocator: Allocator) !Buffer {
-        const buffer_size = @sizeOf(@TypeOf(vertices));
+        const buffer_size: comptime_int = @sizeOf(@TypeOf(vertices));
 
         var queue_families: std.AutoArrayHashMap(u32, void) = .init(allocator);
         defer queue_families.deinit();
@@ -112,7 +117,7 @@ pub const Buffers = struct {
         const data: ?[*]Vertex = @ptrCast(@alignCast(try gc.dev.mapMemory(
             staging_buffer.memory,
             0,
-            @sizeOf(@TypeOf(vertices)),
+            buffer_size,
             .{},
         )));
         {
@@ -133,6 +138,52 @@ pub const Buffers = struct {
         try copy_buffer(transfer_pool, gc.transfer_queue.handle, staging_buffer, vertex_buffer, buffer_size, gc);
 
         return vertex_buffer;
+    }
+
+    fn init_index_buffer(transfer_pool: vk.CommandPool, gc: *const GraphicsContext, allocator: Allocator) !Buffer {
+        const buffer_size: comptime_int = @sizeOf(@TypeOf(vertices));
+
+        var queue_families: std.AutoArrayHashMap(u32, void) = .init(allocator);
+        defer queue_families.deinit();
+
+        try queue_families.ensureTotalCapacity(2);
+        queue_families.putAssumeCapacity(gc.graphics_queue.family, {});
+        queue_families.putAssumeCapacity(gc.transfer_queue.family, {});
+
+        const staging_buffer = try create_buffer(
+            buffer_size,
+            .{ .transfer_src_bit = true },
+            .{ .host_visible_bit = true, .host_coherent_bit = true },
+            .concurrent,
+            queue_families.unmanaged,
+            gc,
+        );
+        defer staging_buffer.deinit(gc);
+
+        const data: ?[*]u16 = @ptrCast(@alignCast(try gc.dev.mapMemory(
+            staging_buffer.memory,
+            0,
+            buffer_size,
+            .{},
+        )));
+        {
+            defer gc.dev.unmapMemory(staging_buffer.memory);
+            @memcpy(data.?, &indices);
+        }
+
+        const index_buffer = try create_buffer(
+            buffer_size,
+            .{ .transfer_dst_bit = true, .index_buffer_bit = true },
+            .{ .device_local_bit = true },
+            .concurrent,
+            queue_families.unmanaged,
+            gc,
+        );
+        errdefer index_buffer.deinit(gc);
+
+        try copy_buffer(transfer_pool, gc.transfer_queue.handle, staging_buffer, index_buffer, buffer_size, gc);
+
+        return index_buffer;
     }
 
     fn copy_buffer(
@@ -273,11 +324,12 @@ pub const Buffers = struct {
         gc.dev.cmdBindPipeline(cmdbuf, .graphics, pipeline.handle);
 
         gc.dev.cmdBindVertexBuffers(cmdbuf, 0, 1, @ptrCast(&self.vertex_buffer), &.{0});
+        gc.dev.cmdBindIndexBuffer(cmdbuf, self.index_buffer.handle, 0, .uint16);
 
         gc.dev.cmdSetViewport(cmdbuf, 0, 1, @ptrCast(&viewport));
         gc.dev.cmdSetScissor(cmdbuf, 0, 1, @ptrCast(&scissor));
 
-        gc.dev.cmdDraw(cmdbuf, 3, 1, 0, 0);
+        gc.dev.cmdDrawIndexed(cmdbuf, @intCast(indices.len), 1, 0, 0, 0);
 
         gc.dev.cmdEndRenderPass(cmdbuf);
         try gc.dev.endCommandBuffer(cmdbuf);
@@ -288,6 +340,7 @@ pub const Buffers = struct {
     pub fn deinit(self: Buffers, gc: *const GraphicsContext) void {
         self.deinit_command_buffers(gc);
 
+        self.index_buffer.deinit(gc);
         self.vertex_buffer.deinit(gc);
 
         gc.dev.destroyCommandPool(self.transfer_command_pool, null);
