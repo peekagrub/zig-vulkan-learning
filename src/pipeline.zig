@@ -4,18 +4,22 @@ const vk = @import("vulkan");
 const GraphicsContext = @import("graphics_context.zig").GraphicsContext;
 const Swapchain = @import("swapchain.zig").Swapchain;
 const Vertex = @import("vertex.zig").Vertex;
+const UniformBufferObject = @import("uniform_buffers.zig").UniformBufferObject;
 
 const vert_spv align(@alignOf(u32)) = @embedFile("vertex_shader").*;
 const frag_spv align(@alignOf(u32)) = @embedFile("fragment_shader").*;
 
 pub const Pipeline = struct {
     render_pass: vk.RenderPass,
-    layout: vk.PipelineLayout,
+    descriptor_layout: vk.DescriptorSetLayout,
+    pipeline_layout: vk.PipelineLayout,
     handle: vk.Pipeline,
 
     pub fn init(gc: *const GraphicsContext, swapchain: Swapchain) !Pipeline {
         var self: Pipeline = undefined;
         try self.init_render_pass(gc, swapchain);
+        errdefer gc.dev.destroyRenderPass(self.render_pass, null);
+
         try self.init_pipeline(gc);
 
         return self;
@@ -111,7 +115,7 @@ pub const Pipeline = struct {
             .rasterizer_discard_enable = .false,
             .polygon_mode = .fill,
             .cull_mode = .{ .back_bit = true },
-            .front_face = .clockwise,
+            .front_face = .counter_clockwise,
             .depth_bias_enable = .false,
             .depth_bias_constant_factor = 0,
             .depth_bias_clamp = 0,
@@ -153,10 +157,18 @@ pub const Pipeline = struct {
             .p_dynamic_states = &dynamic_state,
         };
 
-        self.layout = try gc.dev.createPipelineLayout(&vk.PipelineLayoutCreateInfo{
-            .set_layout_count = 0,
+        self.descriptor_layout = try gc.dev.createDescriptorSetLayout(&vk.DescriptorSetLayoutCreateInfo{
+            .binding_count = 1,
+            .p_bindings = @ptrCast(&UniformBufferObject.layout_binding),
+        }, null);
+        errdefer gc.dev.destroyDescriptorSetLayout(self.descriptor_layout, null);
+
+        self.pipeline_layout = try gc.dev.createPipelineLayout(&vk.PipelineLayoutCreateInfo{
+            .set_layout_count = 1,
+            .p_set_layouts = @ptrCast(&self.descriptor_layout),
             .push_constant_range_count = 0,
         }, null);
+        errdefer gc.dev.destroyPipelineLayout(self.pipeline_layout, null);
 
         const pipeline_info = vk.GraphicsPipelineCreateInfo{
             .flags = .{},
@@ -171,7 +183,7 @@ pub const Pipeline = struct {
             .p_depth_stencil_state = null,
             .p_color_blend_state = &color_blend_state_info,
             .p_dynamic_state = &dynamic_state_info,
-            .layout = self.layout,
+            .layout = self.pipeline_layout,
             .render_pass = self.render_pass,
             .subpass = 0,
             .base_pipeline_handle = .null_handle,
@@ -189,7 +201,8 @@ pub const Pipeline = struct {
 
     pub fn deinit(self: Pipeline, gc: *const GraphicsContext) void {
         gc.dev.destroyPipeline(self.handle, null);
-        gc.dev.destroyPipelineLayout(self.layout, null);
+        gc.dev.destroyPipelineLayout(self.pipeline_layout, null);
+        gc.dev.destroyDescriptorSetLayout(self.descriptor_layout, null);
         gc.dev.destroyRenderPass(self.render_pass, null);
     }
 };
