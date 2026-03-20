@@ -168,6 +168,7 @@ pub const Swapchain = struct {
 
         try gc.dev.resetFences(1, @ptrCast(&frame_fence));
 
+        try buffers.update_uniform_buffer(self.frame_index, self.extent);
         const cmdbuf = try buffers.record_command_buffer(self.frame_index, acquire_result.image_index, gc, self.*, pipeline);
         const current = self.swap_images[acquire_result.image_index];
 

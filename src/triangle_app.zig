@@ -29,7 +29,7 @@ pub const TriangleApp = struct {
         return self;
     }
 
-    pub fn deinit(self: TriangleApp) void {
+    pub fn deinit(self: *TriangleApp) void {
         self.swapchain.wait_for_fences(&self.gc) catch {};
         self.gc.dev.deviceWaitIdle() catch {};
 
