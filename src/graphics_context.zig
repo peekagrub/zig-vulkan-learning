@@ -12,7 +12,7 @@ const DeviceWrapper = vk.DeviceWrapper;
 const Instance = vk.InstanceProxy;
 const Device = vk.DeviceProxy;
 
-const use_validation: bool = builtin.mode == .Debug or builtin.mode == .ReleaseSafe;
+const use_validation: bool = builtin.mode == .Debug;
 
 const width: c_int = 800;
 const height: c_int = 600;
