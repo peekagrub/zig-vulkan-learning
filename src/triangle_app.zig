@@ -10,8 +10,6 @@ const Buffers = @import("buffers.zig").Buffers;
 const Allocator = std.mem.Allocator;
 
 pub const TriangleApp = struct {
-    allocator: Allocator,
-
     gc: GraphicsContext,
     swapchain: Swapchain,
     pipeline: Pipeline,
@@ -19,7 +17,6 @@ pub const TriangleApp = struct {
 
     pub fn init(allocator: Allocator) !TriangleApp {
         var self: TriangleApp = undefined;
-        self.allocator = allocator;
 
         self.gc = try GraphicsContext.init(allocator);
         self.swapchain = try Swapchain.init(&self.gc, allocator, self.gc.get_window_size());
