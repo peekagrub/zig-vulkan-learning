@@ -3,6 +3,7 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const shared = b.option(bool, "shared", "Link against shared GLFW.");
 
     const exe = b.addExecutable(.{
         .name = "zig_vulkan_learning",
@@ -29,7 +30,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .import_vulkan = true,
-        .shared = true,
+        .shared = shared,
     });
 
     const zglfw_mod = zglfw.module("root");
@@ -37,7 +38,12 @@ pub fn build(b: *std.Build) void {
     exe.root_module.addImport("glfw", zglfw_mod);
 
     if (target.result.os.tag != .emscripten) {
-        exe.root_module.linkLibrary(zglfw.artifact("glfw"));
+        const glfw = b.dependency("glfw", .{
+            .target = target,
+            .optimize = optimize,
+            .shared = shared,
+        });
+        exe.root_module.linkLibrary(glfw.artifact("glfw3"));
     }
 
     compile_shaders(b, exe.root_module, optimize);
