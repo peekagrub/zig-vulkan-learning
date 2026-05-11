@@ -260,9 +260,9 @@ const QueueAllocation = struct {
 fn init_device(instance: Instance, candidate: DeviceCandidate, allocator: Allocator) !vk.Device {
     const priority = [_]f32{1.0};
 
-    var queue_create_info: std.AutoArrayHashMap(vk.DeviceQueueCreateInfo, void) = .init(allocator);
-    defer queue_create_info.deinit();
-    try queue_create_info.ensureTotalCapacity(3);
+    var queue_create_info: std.AutoArrayHashMapUnmanaged(vk.DeviceQueueCreateInfo, void) = .{};
+    defer queue_create_info.deinit(allocator);
+    try queue_create_info.ensureUnusedCapacity(allocator, 3);
 
     queue_create_info.putAssumeCapacity(.{
         .s_type = .device_queue_create_info,

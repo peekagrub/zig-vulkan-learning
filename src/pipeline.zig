@@ -192,7 +192,6 @@ pub const Pipeline = struct {
 
         _ = try gc.dev.createGraphicsPipelines(
             .null_handle,
-            1,
             @ptrCast(&pipeline_info),
             null,
             @ptrCast(&self.handle),

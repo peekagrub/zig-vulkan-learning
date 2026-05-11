@@ -6,6 +6,7 @@ const Pipeline = @import("pipeline.zig").Pipeline;
 const Buffers = @import("buffers.zig").Buffers;
 
 const Allocator = std.mem.Allocator;
+const Io = std.Io;
 
 pub const frames_in_flight = 2;
 
@@ -113,7 +114,7 @@ pub const Swapchain = struct {
     }
 
     pub fn wait_for_fences(self: Swapchain, gc: *const GraphicsContext) !void {
-        _ = try gc.dev.waitForFences(@intCast(self.frame_fences.len), self.frame_fences.ptr, .true, std.math.maxInt(u64));
+        _ = try gc.dev.waitForFences(self.frame_fences, .true, std.math.maxInt(u64));
     }
 
     fn deinit_except_swapchain(self: Swapchain, gc: *const GraphicsContext) void {
@@ -149,11 +150,11 @@ pub const Swapchain = struct {
         };
     }
 
-    pub fn present(self: *Swapchain, gc: *const GraphicsContext, buffers: Buffers, pipeline: Pipeline) !PresentState {
+    pub fn present(self: *Swapchain, gc: *const GraphicsContext, buffers: Buffers, pipeline: Pipeline, io: Io) !PresentState {
         const frame_fence = self.frame_fences[self.frame_index];
         const acquire_semaphore = self.acquire_semaphores[self.frame_index];
 
-        _ = try gc.dev.waitForFences(1, @ptrCast(&frame_fence), .true, std.math.maxInt(u64));
+        _ = try gc.dev.waitForFences(@ptrCast(&frame_fence), .true, std.math.maxInt(u64));
 
         const acquire_result = try gc.dev.acquireNextImageKHR(
             self.handle,
@@ -166,9 +167,9 @@ pub const Swapchain = struct {
             return .suboptimal;
         }
 
-        try gc.dev.resetFences(1, @ptrCast(&frame_fence));
+        try gc.dev.resetFences(@ptrCast(&frame_fence));
 
-        try buffers.update_uniform_buffer(self.frame_index, self.extent);
+        try buffers.update_uniform_buffer(self.frame_index, self.extent, io);
         const cmdbuf = try buffers.record_command_buffer(self.frame_index, acquire_result.image_index, gc, self.*, pipeline);
         const current = self.swap_images[acquire_result.image_index];
 
@@ -183,7 +184,7 @@ pub const Swapchain = struct {
             .p_signal_semaphores = @ptrCast(&current.render_finished),
         };
 
-        try gc.dev.queueSubmit(gc.graphics_queue.handle, 1, @ptrCast(&submit_info), frame_fence);
+        try gc.dev.queueSubmit(gc.graphics_queue.handle, @ptrCast(&submit_info), frame_fence);
 
         const present_info = vk.PresentInfoKHR{
             .wait_semaphore_count = 1,

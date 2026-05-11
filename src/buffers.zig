@@ -9,6 +9,7 @@ const Vertex = @import("vertex.zig").Vertex;
 const UniformBufferObject = @import("uniform_buffers.zig").UniformBufferObject;
 
 const Allocator = std.mem.Allocator;
+const Io = std.Io;
 
 const frames_in_flight = @import("swapchain.zig").frames_in_flight;
 const vertices = [_]Vertex{
@@ -20,7 +21,7 @@ const vertices = [_]Vertex{
 const indices = [_]u16{ 0, 1, 2, 2, 3, 0 };
 
 pub const Buffers = struct {
-    var timer: std.time.Timer = undefined;
+    var begin_time: Io.Timestamp = .zero;
 
     allocator: Allocator,
 
@@ -39,8 +40,9 @@ pub const Buffers = struct {
         swapchain: Swapchain,
         pipeline: Pipeline,
         allocator: Allocator,
+        io: Io,
     ) !Buffers {
-        timer = try .start();
+        begin_time = .now(io, .cpu_process);
 
         const framebuffers = try init_framebuffers(gc, swapchain, pipeline, allocator);
         errdefer {
@@ -124,10 +126,10 @@ pub const Buffers = struct {
     fn init_vertex_buffer(transfer_pool: vk.CommandPool, gc: *const GraphicsContext, allocator: Allocator) !Buffer {
         const buffer_size: comptime_int = @sizeOf(@TypeOf(vertices));
 
-        var queue_families: std.AutoArrayHashMap(u32, void) = .init(allocator);
-        defer queue_families.deinit();
+        var queue_families: std.AutoArrayHashMapUnmanaged(u32, void) = .{};
+        defer queue_families.deinit(allocator);
 
-        try queue_families.ensureTotalCapacity(2);
+        try queue_families.ensureTotalCapacity(allocator, 2);
         queue_families.putAssumeCapacity(gc.graphics_queue.family, {});
         queue_families.putAssumeCapacity(gc.transfer_queue.family, {});
 
@@ -136,7 +138,7 @@ pub const Buffers = struct {
             .{ .transfer_src_bit = true },
             .{ .host_visible_bit = true, .host_coherent_bit = true },
             .concurrent,
-            queue_families.unmanaged,
+            queue_families,
             gc,
         );
         defer staging_buffer.deinit(gc);
@@ -152,7 +154,7 @@ pub const Buffers = struct {
             .{ .transfer_dst_bit = true, .vertex_buffer_bit = true },
             .{ .device_local_bit = true },
             .concurrent,
-            queue_families.unmanaged,
+            queue_families,
             gc,
         );
         errdefer vertex_buffer.deinit(gc);
@@ -165,10 +167,10 @@ pub const Buffers = struct {
     fn init_index_buffer(transfer_pool: vk.CommandPool, gc: *const GraphicsContext, allocator: Allocator) !Buffer {
         const buffer_size: comptime_int = @sizeOf(@TypeOf(indices));
 
-        var queue_families: std.AutoArrayHashMap(u32, void) = .init(allocator);
-        defer queue_families.deinit();
+        var queue_families: std.AutoArrayHashMapUnmanaged(u32, void) = .{};
+        defer queue_families.deinit(allocator);
 
-        try queue_families.ensureTotalCapacity(2);
+        try queue_families.ensureTotalCapacity(allocator, 2);
         queue_families.putAssumeCapacity(gc.graphics_queue.family, {});
         queue_families.putAssumeCapacity(gc.transfer_queue.family, {});
 
@@ -177,7 +179,7 @@ pub const Buffers = struct {
             .{ .transfer_src_bit = true },
             .{ .host_visible_bit = true, .host_coherent_bit = true },
             .concurrent,
-            queue_families.unmanaged,
+            queue_families,
             gc,
         );
         defer staging_buffer.deinit(gc);
@@ -193,7 +195,7 @@ pub const Buffers = struct {
             .{ .transfer_dst_bit = true, .index_buffer_bit = true },
             .{ .device_local_bit = true },
             .concurrent,
-            queue_families.unmanaged,
+            queue_families,
             gc,
         );
         errdefer index_buffer.deinit(gc);
@@ -209,10 +211,10 @@ pub const Buffers = struct {
         var uniform_buffers = try allocator.alloc(Buffer, count);
         errdefer allocator.free(uniform_buffers);
 
-        var queue_families: std.AutoArrayHashMap(u32, void) = .init(allocator);
-        defer queue_families.deinit();
+        var queue_families: std.AutoArrayHashMapUnmanaged(u32, void) = .{};
+        defer queue_families.deinit(allocator);
 
-        try queue_families.ensureTotalCapacity(2);
+        try queue_families.ensureTotalCapacity(allocator, 2);
         queue_families.putAssumeCapacity(gc.graphics_queue.family, {});
         queue_families.putAssumeCapacity(gc.transfer_queue.family, {});
 
@@ -225,7 +227,7 @@ pub const Buffers = struct {
                 .{ .uniform_buffer_bit = true },
                 .{ .host_visible_bit = true, .host_coherent_bit = true },
                 .concurrent,
-                queue_families.unmanaged,
+                queue_families,
                 gc,
             );
             errdefer uniform.deinit(gc);
@@ -288,7 +290,7 @@ pub const Buffers = struct {
                 .p_texel_buffer_view = undefined,
             };
 
-            gc.dev.updateDescriptorSets(1, @ptrCast(&descriptor_write), 0, null);
+            gc.dev.updateDescriptorSets(@ptrCast(&descriptor_write), null);
         }
 
         return sets;
@@ -308,13 +310,13 @@ pub const Buffers = struct {
             .command_pool = transfer_pool,
             .command_buffer_count = 1,
         }, @ptrCast(&command_buffer));
-        defer gc.dev.freeCommandBuffers(transfer_pool, 1, @ptrCast(&command_buffer));
+        defer gc.dev.freeCommandBuffers(transfer_pool, @ptrCast(&command_buffer));
 
         try gc.dev.beginCommandBuffer(command_buffer, &vk.CommandBufferBeginInfo{
             .flags = .{ .one_time_submit_bit = true },
         });
 
-        gc.dev.cmdCopyBuffer(command_buffer, src_buf.handle, dst_buf.handle, 1, &[_]vk.BufferCopy{.{
+        gc.dev.cmdCopyBuffer(command_buffer, src_buf.handle, dst_buf.handle, &[_]vk.BufferCopy{.{
             .size = size,
             .dst_offset = 0,
             .src_offset = 0,
@@ -322,7 +324,7 @@ pub const Buffers = struct {
 
         try gc.dev.endCommandBuffer(command_buffer);
 
-        try gc.dev.queueSubmit(transfer_queue, 1, &[_]vk.SubmitInfo{.{
+        try gc.dev.queueSubmit(transfer_queue, &[_]vk.SubmitInfo{.{
             .command_buffer_count = 1,
             .p_command_buffers = @ptrCast(&command_buffer),
         }}, .null_handle);
@@ -431,13 +433,13 @@ pub const Buffers = struct {
 
         gc.dev.cmdBindPipeline(cmdbuf, .graphics, pipeline.handle);
 
-        gc.dev.cmdBindVertexBuffers(cmdbuf, 0, 1, @ptrCast(&self.vertex_buffer.handle), &.{0});
+        gc.dev.cmdBindVertexBuffers(cmdbuf, 0, @ptrCast(&self.vertex_buffer.handle), &.{0});
         gc.dev.cmdBindIndexBuffer(cmdbuf, self.index_buffer.handle, 0, .uint16);
 
-        gc.dev.cmdSetViewport(cmdbuf, 0, 1, @ptrCast(&viewport));
-        gc.dev.cmdSetScissor(cmdbuf, 0, 1, @ptrCast(&scissor));
+        gc.dev.cmdSetViewport(cmdbuf, 0, @ptrCast(&viewport));
+        gc.dev.cmdSetScissor(cmdbuf, 0, @ptrCast(&scissor));
 
-        gc.dev.cmdBindDescriptorSets(cmdbuf, .graphics, pipeline.pipeline_layout, 0, 1, @ptrCast(&self.descriptor_sets[buffer_index]), 0, null);
+        gc.dev.cmdBindDescriptorSets(cmdbuf, .graphics, pipeline.pipeline_layout, 0, @ptrCast(&self.descriptor_sets[buffer_index]), null);
 
         gc.dev.cmdDrawIndexed(cmdbuf, @intCast(indices.len), 1, 0, 0, 0);
 
@@ -451,10 +453,10 @@ pub const Buffers = struct {
         self: Buffers,
         buffer_index: usize,
         extent: vk.Extent2D,
+        io: Io,
     ) !void {
-        const time = timer.read();
-        const float_time: f32 = @floatFromInt(time);
-        const time_seconds: f32 = float_time / std.time.ns_per_s;
+        const time = begin_time.untilNow(io, .cpu_process);
+        const time_seconds: f32 = @as(f32, @floatFromInt(time.toNanoseconds())) / std.time.ns_per_s;
 
         const width: f32 = @floatFromInt(extent.width);
         const height: f32 = @floatFromInt(extent.height);
@@ -491,7 +493,7 @@ pub const Buffers = struct {
     }
 
     fn deinit_command_buffers(self: Buffers, gc: *const GraphicsContext) void {
-        gc.dev.freeCommandBuffers(self.graphics_command_pool, @intCast(self.graphics_command_buffers.len), self.graphics_command_buffers.ptr);
+        gc.dev.freeCommandBuffers(self.graphics_command_pool, self.graphics_command_buffers);
         self.allocator.free(self.graphics_command_buffers);
     }
 

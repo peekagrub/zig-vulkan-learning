@@ -8,20 +8,25 @@ const Pipeline = @import("pipeline.zig").Pipeline;
 const Buffers = @import("buffers.zig").Buffers;
 
 const Allocator = std.mem.Allocator;
+const Io = std.Io;
 
 pub const TriangleApp = struct {
+    io: Io,
+
     gc: GraphicsContext,
     swapchain: Swapchain,
     pipeline: Pipeline,
     buffers: Buffers,
 
-    pub fn init(allocator: Allocator) !TriangleApp {
+    pub fn init(allocator: Allocator, io: Io) !TriangleApp {
         var self: TriangleApp = undefined;
+
+        self.io = io;
 
         self.gc = try GraphicsContext.init(allocator);
         self.swapchain = try Swapchain.init(&self.gc, allocator, self.gc.get_window_size());
         self.pipeline = try Pipeline.init(&self.gc, self.swapchain);
-        self.buffers = try Buffers.init(&self.gc, self.swapchain, self.pipeline, allocator);
+        self.buffers = try Buffers.init(&self.gc, self.swapchain, self.pipeline, allocator, io);
 
         return self;
     }
@@ -39,8 +44,8 @@ pub const TriangleApp = struct {
     pub fn run(self: *TriangleApp) !void {
         var buffer: [256]u8 = undefined;
 
-        var timer = try std.time.Timer.start();
-        var stdout = std.fs.File.stdout().writer(&buffer);
+        var prev_time: Io.Timestamp = .now(self.io, .cpu_process);
+        var stdout = std.Io.File.stdout().writer(self.io, &buffer);
         _ = try stdout.interface.write("\u{1b}[?25l");
         defer _ = stdout.interface.write("\u{1b}[?25h") catch {};
 
@@ -67,18 +72,21 @@ pub const TriangleApp = struct {
                 try self.buffers.recreate(&self.gc, self.swapchain, self.pipeline);
             }
 
-            state = self.swapchain.present(&self.gc, self.buffers, self.pipeline) catch |err| switch (err) {
+            state = self.swapchain.present(&self.gc, self.buffers, self.pipeline, self.io) catch |err| switch (err) {
                 error.OutOfDateKHR => .suboptimal,
                 else => |narrow| return narrow,
             };
             glfw.pollEvents();
 
             if (frame_counter & 0x7f == 0) {
-                const duration_ns: f64 = @floatFromInt(timer.lap());
-                const fps: f64 = @as(f64, @floatFromInt(frame_counter)) / (duration_ns / std.time.ns_per_s);
+                const now: Io.Timestamp = .now(self.io, .cpu_process);
+                const duration = prev_time.durationTo(now);
+                const float_frame_counter: f64 = @floatFromInt(frame_counter);
+                const fps: f64 = float_frame_counter / (@as(f64, @floatFromInt(duration.toNanoseconds())) / std.time.ns_per_s);
                 try stdout.interface.print("FPS: {d:.3}\r", .{fps});
 
                 frame_counter = 0;
+                prev_time = now;
             }
         }
 
