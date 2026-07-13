@@ -4,8 +4,6 @@ const debug = std.debug;
 const vk = @import("vulkan");
 const glfw = @import("glfw");
 
-extern fn glfwInitVulkanLoader(loader: vk.PfnGetInstanceProcAddr) void;
-
 pub const HelloTriangleApp = struct {
     const Self = @This();
 
@@ -14,11 +12,6 @@ pub const HelloTriangleApp = struct {
 
     pub fn init(width: u16, height: u16, name: [:0]const u8) !Self {
         var self: Self = undefined;
-
-        vk_loader.init();
-        if (!vk_loader.available) {
-            return error.NoVulkan;
-        }
 
         try self.initWindow(width, height, name);
         errdefer self.deinitWindow();
@@ -30,8 +23,6 @@ pub const HelloTriangleApp = struct {
     }
 
     fn initWindow(self: *Self, width: u16, height: u16, name: [:0]const u8) !void {
-        glfwInitVulkanLoader(vk_loader.getInstanceProcAddress.?);
-
         try glfw.init();
 
         if (!glfw.isVulkanSupported()) {
@@ -46,11 +37,13 @@ pub const HelloTriangleApp = struct {
     }
 
     fn initVulkan(self: *Self) !void {
+        try vk_loader.init();
+
         self.vkb = .load(getInstanceProcAddress);
     }
 
     pub fn run(self: Self) void {
-        std.log.info("Running app\n", .{});
+        std.log.info("Running app", .{});
 
         while (!self.window.shouldClose()) {
             glfw.pollEvents();
@@ -81,7 +74,7 @@ const VulkanLoaderState = struct {
     handle: ?*anyopaque = undefined,
     getInstanceProcAddress: ?vk.PfnGetInstanceProcAddr = null,
 
-    fn init(self: *Self) void {
+    fn init(self: *Self) !void {
         self.handle = std.c.dlopen("libvulkan.so.1", .{
             .LAZY = true,
         });
@@ -90,6 +83,8 @@ const VulkanLoaderState = struct {
 
         if (self.getInstanceProcAddress != null) {
             self.available = true;
+        } else {
+            return error.NoVulkan;
         }
     }
 
@@ -105,14 +100,6 @@ const VulkanLoaderState = struct {
 var vk_loader: VulkanLoaderState = .{};
 
 fn getInstanceProcAddress(instance: vk.Instance, procname: [*:0]const u8) vk.PfnVoidFunction {
-    if (!vk_loader.available) {
-        vk_loader.init();
-
-        if (!vk_loader.available) {
-            return null;
-        }
-    }
-
     const procname_slice: []const u8 = std.mem.span(procname);
 
     if (std.mem.eql(u8, procname_slice, "vkGetInstanceProcAddr")) {
