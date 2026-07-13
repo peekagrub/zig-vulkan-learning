@@ -10,11 +10,13 @@ const Allocator = std.mem.Allocator;
 const use_validation: bool = builtin.mode == .Debug;
 
 const VulkanLoadingError = error{NoVulkan};
-const VulkanError = error{
-    VulkanErrorNotSupported,
+const VulkanDeviceLoadingError = error{ NoDevices, NoSuitableDevices } || vk.InstanceProxy.EnumeratePhysicalDevicesAllocError || vk.InstanceProxy.EnumerateDeviceExtensionPropertiesAllocError;
+const VulkanInstanceError = error{
+    VulkanNotSupported,
     ExtensionNotSupported,
     LayerNotSupported,
-} || VulkanLoadingError || vk.BaseWrapper.CreateInstanceError || vk.BaseWrapper.EnumerateInstanceExtensionPropertiesAllocError;
+} || vk.BaseWrapper.CreateInstanceError || vk.BaseWrapper.EnumerateInstanceExtensionPropertiesAllocError;
+const VulkanError = VulkanLoadingError || VulkanInstanceError || VulkanDeviceLoadingError;
 const GlfwError = glfw.Error || VulkanLoadingError;
 const AppError = GlfwError || VulkanError;
 
@@ -28,6 +30,7 @@ pub const HelloTriangleApp = struct {
 
     instance: vk.InstanceProxy,
     debug_messenger: if (use_validation) vk.DebugUtilsMessengerEXT else void,
+    physical_device: vk.PhysicalDevice,
 
     pub fn init(width: u16, height: u16, name: [:0]const u8, allocator: Allocator) AppError!Self {
         var self: Self = undefined;
@@ -62,6 +65,15 @@ pub const HelloTriangleApp = struct {
         self.vkb = .load(getInstanceProcAddress);
 
         try self.createInstance();
+        errdefer {
+            if (use_validation) {
+                self.instance.destroyDebugUtilsMessengerEXT(self.debug_messenger, null);
+            }
+            self.instance.destroyInstance(null);
+            self.allocator.destroy(self.instance.wrapper);
+        }
+
+        try self.pickPhysicalDevice();
     }
 
     fn createInstance(self: *Self) AppError!void {
@@ -73,7 +85,7 @@ pub const HelloTriangleApp = struct {
                 supported_version.major,
                 supported_version.minor,
             });
-            return error.VulkanErrorNotSupported;
+            return error.VulkanNotSupported;
         }
 
         std.log.debug("Max supported version: {}.{}", .{ supported_version.major, supported_version.minor });
@@ -218,6 +230,100 @@ pub const HelloTriangleApp = struct {
         }
 
         return layers;
+    }
+
+    fn pickPhysicalDevice(self: *Self) VulkanDeviceLoadingError!void {
+        const physical_devices = try self.instance.enumeratePhysicalDevicesAlloc(self.allocator);
+        defer self.allocator.free(physical_devices);
+
+        if (physical_devices.len == 0) {
+            std.log.err("Found no Vulkan capable GPUs", .{});
+            return error.NoDevices;
+        }
+
+        for (physical_devices) |pdev| {
+            if (try self.isDeviceSuitable(pdev)) {
+                self.physical_device = pdev;
+                break;
+            }
+        } else {
+            std.log.err("Found no suitable GPU", .{});
+            return error.NoSuitableDevices;
+        }
+    }
+
+    fn isDeviceSuitable(self: *const Self, physical_device: vk.PhysicalDevice) vk.InstanceProxy.EnumerateDeviceExtensionPropertiesAllocError!bool {
+        const properties = self.instance.getPhysicalDeviceProperties(physical_device);
+        var extended_dynamic_state_features: vk.PhysicalDeviceExtendedDynamicStateFeaturesEXT = .{};
+        var vulkan_1_3_features: vk.PhysicalDeviceVulkan13Features = .{
+            .p_next = &extended_dynamic_state_features,
+        };
+        var vulkan_1_1_features: vk.PhysicalDeviceVulkan11Features = .{
+            .p_next = &vulkan_1_3_features,
+        };
+        var features: vk.PhysicalDeviceFeatures2 = .{
+            .p_next = &vulkan_1_1_features,
+            .features = undefined,
+        };
+        self.instance.getPhysicalDeviceFeatures2(physical_device, &features);
+        const queue_families = try self.instance.getPhysicalDeviceQueueFamilyPropertiesAlloc(physical_device, self.allocator);
+        defer self.allocator.free(queue_families);
+
+        const supports_vulkan_1_4 = properties.api_version >= vk.API_VERSION_1_4.toU32();
+        const api_version: vk.Version = @bitCast(properties.api_version);
+        if (!supports_vulkan_1_4) {
+            std.log.debug("Device doesn't support Vulkan 1.4, max supported is: {d}.{d}", .{ api_version.major, api_version.minor });
+        }
+
+        const supports_graphics = blk: {
+            for (queue_families) |queue_family| {
+                if (queue_family.queue_flags.graphics_bit) {
+                    break :blk true;
+                }
+            } else {
+                break :blk false;
+            }
+        };
+
+        const device_extensions = [_][*:0]const u8{vk.extensions.khr_swapchain.name};
+
+        const device_extension_properties = try self.instance.enumerateDeviceExtensionPropertiesAlloc(physical_device, null, self.allocator);
+        defer self.allocator.free(device_extension_properties);
+
+        const supports_required_extensions = blk: {
+            for (device_extensions) |extension| {
+                const ext_span: []const u8 = std.mem.span(extension);
+                for (device_extension_properties) |prop| {
+                    const prop_name: []const u8 = std.mem.sliceTo(&prop.extension_name, 0);
+
+                    if (std.mem.eql(u8, ext_span, prop_name)) {
+                        break;
+                    }
+                } else {
+                    break :blk false;
+                }
+            }
+
+            break :blk true;
+        };
+
+        if (!supports_required_extensions) {
+            std.log.debug("Device doesn't support the required extensions: ", .{});
+            for (device_extensions) |extension| {
+                std.log.debug("Device Extension: {s}", .{extension});
+            }
+        }
+
+        const supports_required_features = vulkan_1_1_features.shader_draw_parameters == .true and vulkan_1_3_features.dynamic_rendering == .true and extended_dynamic_state_features.extended_dynamic_state == .true;
+        if (!supports_required_features) {
+            std.log.debug("Device doesn't support the required features", .{});
+        }
+
+        if (supports_vulkan_1_4 and supports_graphics and supports_required_extensions and supports_required_features) {
+            return true;
+        }
+
+        return false;
     }
 
     pub fn run(self: Self) void {
