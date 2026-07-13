@@ -27,7 +27,7 @@ pub const HelloTriangleApp = struct {
     vkb: vk.BaseWrapper,
 
     instance: vk.InstanceProxy,
-    debug_messenger: vk.DebugUtilsMessengerEXT,
+    debug_messenger: if (use_validation) vk.DebugUtilsMessengerEXT else void,
 
     pub fn init(width: u16, height: u16, name: [:0]const u8, allocator: Allocator) AppError!Self {
         var self: Self = undefined;
