@@ -8,6 +8,7 @@ const glfw = @import("glfw");
 const Allocator = std.mem.Allocator;
 
 const use_validation: bool = builtin.mode == .Debug;
+const use_custom_proc: bool = builtin.os.tag == .linux;
 
 const VulkanLoadingError = error{NoVulkan};
 const VulkanDeviceLoadingError = error{ NoDevices, NoSuitableDevices } || vk.InstanceProxy.EnumeratePhysicalDevicesAllocError || vk.InstanceProxy.EnumerateDeviceExtensionPropertiesAllocError;
@@ -60,9 +61,10 @@ pub const HelloTriangleApp = struct {
     }
 
     fn initVulkan(self: *Self) AppError!void {
-        try vk_loader.init();
-
-        self.vkb = .load(getInstanceProcAddress);
+        if (use_custom_proc) {
+            try vk_loader.init();
+            errdefer vk_loader.deinit();
+        }
 
         try self.createInstance();
         errdefer {
@@ -77,6 +79,8 @@ pub const HelloTriangleApp = struct {
     }
 
     fn createInstance(self: *Self) AppError!void {
+        self.vkb = .load(if (use_custom_proc) getInstanceProcAddress else glfw.getInstanceProcAddress);
+
         const version = try self.vkb.enumerateInstanceVersion();
         const supported_version: vk.Version = @bitCast(version);
 
@@ -114,10 +118,10 @@ pub const HelloTriangleApp = struct {
             .api_version = vk.API_VERSION_1_4.toU32(),
         };
 
-        var extensions = try getRequiredExtensions(self.*);
+        var extensions = try getRequiredExtensions(self);
         defer extensions.deinit(self.allocator);
 
-        var layers = try getRequiredLayers(self.*);
+        var layers: std.ArrayList([*:0]const u8) = getRequiredLayers(self) catch .empty;
         defer layers.deinit(self.allocator);
 
         const create_info = vk.InstanceCreateInfo{
@@ -143,7 +147,7 @@ pub const HelloTriangleApp = struct {
         }
     }
 
-    fn getRequiredExtensions(self: Self) AppError!std.ArrayList([*:0]const u8) {
+    fn getRequiredExtensions(self: *const Self) AppError!std.ArrayList([*:0]const u8) {
         var extensions: std.ArrayList([*:0]const u8) = .empty;
         errdefer extensions.deinit(self.allocator);
 
@@ -161,7 +165,7 @@ pub const HelloTriangleApp = struct {
 
         std.log.debug("Supported extensions:", .{});
         for (extension_properties) |props| {
-            std.log.debug("Extension: '{s}', version: {d}", .{ props.extension_name, props.spec_version });
+            std.log.debug("Extension: '{s}', version: {d}", .{ std.mem.sliceTo(&props.extension_name, 0), props.spec_version });
         }
 
         std.log.debug("Required extensions count: {d}", .{extensions.items.len});
@@ -172,12 +176,9 @@ pub const HelloTriangleApp = struct {
         for (extensions.items) |extension| {
             const ext_span: []const u8 = std.mem.span(extension);
             for (extension_properties) |prop| {
-                // have to convert it to a slice that terminates in 0 so that
-                // std.mem.eql only compares the relevant bytes of the name
-                const prop_name: [*:0]const u8 = @ptrCast(&prop.extension_name);
-                const prop_name_span: []const u8 = std.mem.span(prop_name);
+                const prop_name: []const u8 = std.mem.sliceTo(&prop.extension_name, 0);
 
-                if (std.mem.eql(u8, ext_span, prop_name_span)) {
+                if (std.mem.eql(u8, ext_span, prop_name)) {
                     break;
                 }
             } else {
@@ -189,7 +190,7 @@ pub const HelloTriangleApp = struct {
         return extensions;
     }
 
-    fn getRequiredLayers(self: Self) AppError!std.ArrayList([*:0]const u8) {
+    fn getRequiredLayers(self: *const Self) AppError!std.ArrayList([*:0]const u8) {
         var layers: std.ArrayList([*:0]const u8) = .empty;
         errdefer layers.deinit(self.allocator);
 
@@ -203,7 +204,7 @@ pub const HelloTriangleApp = struct {
         std.log.debug("Supported layers:", .{});
         for (layer_properties) |props| {
             const version: vk.Version = @bitCast(props.spec_version);
-            std.log.debug("Layer: '{s}', version: {d}.{d}.{d}", .{ props.layer_name, version.major, version.minor, version.patch });
+            std.log.debug("Layer: '{s}', version: {d}.{d}.{d}", .{ std.mem.sliceTo(&props.layer_name, 0), version.major, version.minor, version.patch });
         }
 
         std.log.debug("Required layers count: {d}", .{layers.items.len});
@@ -215,16 +216,13 @@ pub const HelloTriangleApp = struct {
             const layer_span: []const u8 = std.mem.span(layer);
 
             for (layer_properties) |prop| {
-                // have to convert it to a slice that terminates in 0 so that
-                // std.mem.eql only compares the relevant bytes of the name
-                const prop_name: [*:0]const u8 = @ptrCast(&prop.layer_name);
-                const prop_name_span: []const u8 = std.mem.span(prop_name);
+                const prop_name: []const u8 = std.mem.sliceTo(&prop.layer_name, 0);
 
-                if (std.mem.eql(u8, layer_span, prop_name_span)) {
+                if (std.mem.eql(u8, layer_span, prop_name)) {
                     break;
                 }
             } else {
-                std.log.err("Layer {s} is not supported", .{layer_span});
+                std.log.warn("Layer {s} is not supported", .{layer_span});
                 return error.LayerNotSupported;
             }
         }
@@ -353,7 +351,9 @@ pub const HelloTriangleApp = struct {
         self.instance.destroyInstance(null);
         self.allocator.destroy(self.instance.wrapper);
 
-        vk_loader.deinit();
+        if (use_custom_proc) {
+            vk_loader.deinit();
+        }
     }
 };
 
