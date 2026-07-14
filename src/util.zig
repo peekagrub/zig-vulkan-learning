@@ -1,10 +1,18 @@
 const std = @import("std");
 const vk = @import("vulkan");
 
-pub fn StructureChain(chain_struct: type) type {
-    const type_info = @typeInfo(chain_struct);
+pub fn StructureChain(ChainStruct: type) type {
+    const type_info = @typeInfo(ChainStruct);
+
+    if (type_info != .@"struct") {
+        @compileError(@typeName(ChainStruct) ++ " has to be a struct, got a " ++ @tagName(type_info));
+    }
 
     const fields = type_info.@"struct".fields;
+
+    if (fields.len < 1) {
+        @compileError(@typeName(ChainStruct) ++ " has to have at least one field");
+    }
 
     comptime var field_names: [fields.len][]const u8 = [_][]const u8{""} ** fields.len;
 
@@ -15,6 +23,16 @@ pub fn StructureChain(chain_struct: type) type {
     comptime var field_attrs: [fields.len]Attributes = [_]Attributes{.{}} ** fields.len;
 
     for (fields, 0..) |field, i| {
+        const field_info = @typeInfo(field.type);
+
+        if (field_info != .@"struct") {
+            @compileError("Field '" ++ field.name ++ "' has to be a struct, got a " ++ @tagName(field_info));
+        } else if (!@hasField(field.type, "p_next")) {
+            @compileError("Field '" ++ field.name ++ "' has to have a p_next field");
+        } else if (@FieldType(field.type, "p_next") != ?*anyopaque) {
+            @compileError("Field '" ++ field.name ++ "' has to have a p_next of type '?*anyopaque, found '" ++ @typeName(@FieldType(field.type, "p_next")) ++ "'");
+        }
+
         field_names[i] = field.name;
         field_types[i] = field.type;
         field_attrs[i] = Attributes{
