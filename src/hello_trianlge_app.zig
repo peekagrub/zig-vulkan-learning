@@ -5,21 +5,13 @@ const debug = std.debug;
 const vk = @import("vulkan");
 const glfw = @import("glfw");
 
+const util = @import("util.zig");
+
 const Allocator = std.mem.Allocator;
+const StructureChain = util.StructureChain;
 
 const use_validation: bool = builtin.mode == .Debug;
 const use_custom_proc: bool = builtin.os.tag == .linux;
-
-const VulkanLoadingError = error{NoVulkan};
-const VulkanDeviceLoadingError = error{ NoDevices, NoSuitableDevices } || vk.InstanceProxy.EnumeratePhysicalDevicesAllocError || vk.InstanceProxy.EnumerateDeviceExtensionPropertiesAllocError;
-const VulkanInstanceError = error{
-    VulkanNotSupported,
-    ExtensionNotSupported,
-    LayerNotSupported,
-} || vk.BaseWrapper.CreateInstanceError || vk.BaseWrapper.EnumerateInstanceExtensionPropertiesAllocError;
-const VulkanError = VulkanLoadingError || VulkanInstanceError || VulkanDeviceLoadingError;
-const GlfwError = glfw.Error || VulkanLoadingError;
-const AppError = GlfwError || VulkanError;
 
 pub const HelloTriangleApp = struct {
     const Self = @This();
@@ -33,7 +25,10 @@ pub const HelloTriangleApp = struct {
     debug_messenger: if (use_validation) vk.DebugUtilsMessengerEXT else void,
     physical_device: vk.PhysicalDevice,
 
-    pub fn init(width: u16, height: u16, name: [:0]const u8, allocator: Allocator) AppError!Self {
+    device: vk.DeviceProxy,
+    graphics_queue: vk.Queue,
+
+    pub fn init(width: u16, height: u16, name: [:0]const u8, allocator: Allocator) !Self {
         var self: Self = undefined;
         self.allocator = allocator;
 
@@ -44,6 +39,19 @@ pub const HelloTriangleApp = struct {
         errdefer self.deinitVulkan();
 
         return self;
+    }
+
+    pub fn run(self: Self) void {
+        std.log.info("Running app", .{});
+
+        while (!self.window.shouldClose()) {
+            glfw.pollEvents();
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        self.deinitVulkan();
+        self.deinitWindow();
     }
 
     fn initWindow(self: *Self, width: u16, height: u16, name: [:0]const u8) !void {
@@ -60,7 +68,7 @@ pub const HelloTriangleApp = struct {
         self.window = try glfw.Window.create(@intCast(width), @intCast(height), name, null, null);
     }
 
-    fn initVulkan(self: *Self) AppError!void {
+    fn initVulkan(self: *Self) !void {
         if (use_custom_proc) {
             try vk_loader.init();
             errdefer vk_loader.deinit();
@@ -76,9 +84,15 @@ pub const HelloTriangleApp = struct {
         }
 
         try self.pickPhysicalDevice();
+
+        try self.createLogicalDevice();
+        errdefer {
+            self.device.destroyDevice(null);
+            self.allocator.destroy(self.device.wrapper);
+        }
     }
 
-    fn createInstance(self: *Self) AppError!void {
+    fn createInstance(self: *Self) !void {
         self.vkb = .load(if (use_custom_proc) getInstanceProcAddress else glfw.getInstanceProcAddress);
 
         const version = try self.vkb.enumerateInstanceVersion();
@@ -118,7 +132,7 @@ pub const HelloTriangleApp = struct {
             .api_version = vk.API_VERSION_1_4.toU32(),
         };
 
-        var extensions = try getRequiredExtensions(self);
+        var extensions = try getRequiredInstanceExtensions(self);
         defer extensions.deinit(self.allocator);
 
         var layers: std.ArrayList([*:0]const u8) = getRequiredLayers(self) catch .empty;
@@ -144,10 +158,90 @@ pub const HelloTriangleApp = struct {
 
         if (use_validation) {
             self.debug_messenger = try self.instance.createDebugUtilsMessengerEXT(&debug_create_info, null);
+            errdefer self.instance.destroyDebugUtilsMessengerEXT(self.debug_messenger, null);
         }
     }
 
-    fn getRequiredExtensions(self: *const Self) AppError!std.ArrayList([*:0]const u8) {
+    fn pickPhysicalDevice(self: *Self) !void {
+        const physical_devices = try self.instance.enumeratePhysicalDevicesAlloc(self.allocator);
+        defer self.allocator.free(physical_devices);
+
+        if (physical_devices.len == 0) {
+            std.log.err("Found no Vulkan capable GPUs", .{});
+            return error.NoDevices;
+        }
+
+        for (physical_devices) |pdev| {
+            if (try self.isDeviceSuitable(pdev)) {
+                self.physical_device = pdev;
+                break;
+            }
+        } else {
+            std.log.err("Found no suitable GPU", .{});
+            return error.NoSuitableDevices;
+        }
+    }
+
+    fn createLogicalDevice(self: *Self) !void {
+        const queue_family_properties = try self.instance.getPhysicalDeviceQueueFamilyPropertiesAlloc(self.physical_device, self.allocator);
+        defer self.allocator.free(queue_family_properties);
+
+        const graphics_queue_family = blk: {
+            for (queue_family_properties, 0..) |properties, i| {
+                const family: u32 = @intCast(i);
+                if (properties.queue_flags.graphics_bit) {
+                    break :blk family;
+                }
+            } else unreachable;
+        };
+
+        const queue_priority: f32 = 0.5;
+
+        const device_queue_create_info = vk.DeviceQueueCreateInfo{
+            .queue_family_index = graphics_queue_family,
+            .queue_count = 1,
+            .p_queue_priorities = @ptrCast(&queue_priority),
+        };
+
+        const structure_chain = struct {
+            vulkan_1_1: vk.PhysicalDeviceVulkan11Features = .{
+                .shader_draw_parameters = .true,
+            },
+            feature: vk.PhysicalDeviceFeatures2 = .{
+                .features = .{},
+            },
+            vulkan_1_3: vk.PhysicalDeviceVulkan13Features = .{
+                .dynamic_rendering = .true,
+            },
+            extended_dynamic_state: vk.PhysicalDeviceExtendedDynamicStateFeaturesEXT = .{
+                .extended_dynamic_state = .true,
+            },
+        };
+        var feature_chain = StructureChain(structure_chain){};
+        feature_chain.init_pointers();
+
+        const required_device_extensions = [_][:0]const u8{vk.extensions.khr_swapchain.name};
+
+        const device_create_info = vk.DeviceCreateInfo{
+            .p_next = feature_chain.head(),
+            .queue_create_info_count = 1,
+            .p_queue_create_infos = @ptrCast(&device_queue_create_info),
+            .enabled_extension_count = @intCast(required_device_extensions.len),
+            .pp_enabled_extension_names = @ptrCast(&required_device_extensions),
+        };
+
+        const device = try self.instance.createDevice(self.physical_device, &device_create_info, null);
+
+        const vkd = try self.allocator.create(vk.DeviceWrapper);
+        errdefer self.allocator.destroy(vkd);
+        vkd.* = .load(device, self.instance.wrapper.dispatch.vkGetDeviceProcAddr.?);
+        self.device = .init(device, vkd);
+        errdefer self.device.destroyDevice(null);
+
+        self.graphics_queue = self.device.getDeviceQueue(graphics_queue_family, 0);
+    }
+
+    fn getRequiredInstanceExtensions(self: *const Self) !std.ArrayList([*:0]const u8) {
         var extensions: std.ArrayList([*:0]const u8) = .empty;
         errdefer extensions.deinit(self.allocator);
 
@@ -190,7 +284,7 @@ pub const HelloTriangleApp = struct {
         return extensions;
     }
 
-    fn getRequiredLayers(self: *const Self) AppError!std.ArrayList([*:0]const u8) {
+    fn getRequiredLayers(self: *const Self) !std.ArrayList([*:0]const u8) {
         var layers: std.ArrayList([*:0]const u8) = .empty;
         errdefer layers.deinit(self.allocator);
 
@@ -230,40 +324,19 @@ pub const HelloTriangleApp = struct {
         return layers;
     }
 
-    fn pickPhysicalDevice(self: *Self) VulkanDeviceLoadingError!void {
-        const physical_devices = try self.instance.enumeratePhysicalDevicesAlloc(self.allocator);
-        defer self.allocator.free(physical_devices);
-
-        if (physical_devices.len == 0) {
-            std.log.err("Found no Vulkan capable GPUs", .{});
-            return error.NoDevices;
-        }
-
-        for (physical_devices) |pdev| {
-            if (try self.isDeviceSuitable(pdev)) {
-                self.physical_device = pdev;
-                break;
-            }
-        } else {
-            std.log.err("Found no suitable GPU", .{});
-            return error.NoSuitableDevices;
-        }
-    }
-
-    fn isDeviceSuitable(self: *const Self, physical_device: vk.PhysicalDevice) vk.InstanceProxy.EnumerateDeviceExtensionPropertiesAllocError!bool {
+    fn isDeviceSuitable(self: *const Self, physical_device: vk.PhysicalDevice) !bool {
         const properties = self.instance.getPhysicalDeviceProperties(physical_device);
-        var extended_dynamic_state_features: vk.PhysicalDeviceExtendedDynamicStateFeaturesEXT = .{};
-        var vulkan_1_3_features: vk.PhysicalDeviceVulkan13Features = .{
-            .p_next = &extended_dynamic_state_features,
+
+        const structure_chain = struct {
+            feature: vk.PhysicalDeviceFeatures2 = .{ .features = .{} },
+            vulkan_1_1: vk.PhysicalDeviceVulkan11Features = .{},
+            vulkan_1_3: vk.PhysicalDeviceVulkan13Features = .{},
+            extended_dynamic_state: vk.PhysicalDeviceExtendedDynamicStateFeaturesEXT = .{},
         };
-        var vulkan_1_1_features: vk.PhysicalDeviceVulkan11Features = .{
-            .p_next = &vulkan_1_3_features,
-        };
-        var features: vk.PhysicalDeviceFeatures2 = .{
-            .p_next = &vulkan_1_1_features,
-            .features = undefined,
-        };
-        self.instance.getPhysicalDeviceFeatures2(physical_device, &features);
+        var feature_chain = StructureChain(structure_chain){};
+        feature_chain.init_pointers();
+
+        self.instance.getPhysicalDeviceFeatures2(physical_device, feature_chain.head());
         const queue_families = try self.instance.getPhysicalDeviceQueueFamilyPropertiesAlloc(physical_device, self.allocator);
         defer self.allocator.free(queue_families);
 
@@ -312,9 +385,10 @@ pub const HelloTriangleApp = struct {
             }
         }
 
-        const supports_required_features = vulkan_1_1_features.shader_draw_parameters == .true and vulkan_1_3_features.dynamic_rendering == .true and extended_dynamic_state_features.extended_dynamic_state == .true;
+        const supports_required_features = feature_chain.fields.vulkan_1_1.shader_draw_parameters == .true and feature_chain.fields.vulkan_1_3.dynamic_rendering == .true and feature_chain.fields.extended_dynamic_state.extended_dynamic_state == .true;
         if (!supports_required_features) {
             std.log.debug("Device doesn't support the required features", .{});
+            std.log.debug("Found features: {}", .{feature_chain});
         }
 
         if (supports_vulkan_1_4 and supports_graphics and supports_required_extensions and supports_required_features) {
@@ -322,19 +396,6 @@ pub const HelloTriangleApp = struct {
         }
 
         return false;
-    }
-
-    pub fn run(self: Self) void {
-        std.log.info("Running app", .{});
-
-        while (!self.window.shouldClose()) {
-            glfw.pollEvents();
-        }
-    }
-
-    pub fn deinit(self: Self) void {
-        self.deinitVulkan();
-        self.deinitWindow();
     }
 
     fn deinitWindow(self: Self) void {
@@ -347,6 +408,9 @@ pub const HelloTriangleApp = struct {
         if (use_validation) {
             self.instance.destroyDebugUtilsMessengerEXT(self.debug_messenger, null);
         }
+
+        self.device.destroyDevice(null);
+        self.allocator.destroy(self.device.wrapper);
 
         self.instance.destroyInstance(null);
         self.allocator.destroy(self.instance.wrapper);
