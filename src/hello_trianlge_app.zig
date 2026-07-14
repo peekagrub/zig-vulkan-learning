@@ -56,6 +56,7 @@ pub const HelloTriangleApp = struct {
 
     fn initWindow(self: *Self, width: u16, height: u16, name: [:0]const u8) !void {
         try glfw.init();
+        errdefer glfw.terminate();
 
         if (!glfw.isVulkanSupported()) {
             std.log.err("GLFW could not find vulkan\n", .{});
@@ -66,6 +67,7 @@ pub const HelloTriangleApp = struct {
         glfw.windowHint(.resizable, false);
 
         self.window = try glfw.Window.create(@intCast(width), @intCast(height), name, null, null);
+        errdefer self.window.destroy();
     }
 
     fn initVulkan(self: *Self) !void {
@@ -205,7 +207,7 @@ pub const HelloTriangleApp = struct {
 
         const required_device_extensions = [_][:0]const u8{vk.extensions.khr_swapchain.name};
 
-        const structure_chain = struct {
+        const StructureFields = struct {
             device_create_info: vk.DeviceCreateInfo = .{
                 .queue_create_info_count = 1,
                 .enabled_extension_count = @intCast(required_device_extensions.len),
@@ -224,7 +226,7 @@ pub const HelloTriangleApp = struct {
                 .extended_dynamic_state = .true,
             },
         };
-        var feature_chain = StructureChain(structure_chain){};
+        var feature_chain = StructureChain(StructureFields){};
         feature_chain.fields.device_create_info.p_queue_create_infos = @ptrCast(&device_queue_create_info);
         feature_chain.init_pointers();
 
@@ -325,13 +327,13 @@ pub const HelloTriangleApp = struct {
     fn isDeviceSuitable(self: *const Self, physical_device: vk.PhysicalDevice) !bool {
         const properties = self.instance.getPhysicalDeviceProperties(physical_device);
 
-        const structure_chain = struct {
+        const StructureFields = struct {
             feature: vk.PhysicalDeviceFeatures2 = .{ .features = .{} },
             vulkan_1_1: vk.PhysicalDeviceVulkan11Features = .{},
             vulkan_1_3: vk.PhysicalDeviceVulkan13Features = .{},
             extended_dynamic_state: vk.PhysicalDeviceExtendedDynamicStateFeaturesEXT = .{},
         };
-        var feature_chain = StructureChain(structure_chain){};
+        var feature_chain = StructureChain(StructureFields){};
         feature_chain.init_pointers();
 
         self.instance.getPhysicalDeviceFeatures2(physical_device, feature_chain.head());

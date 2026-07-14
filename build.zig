@@ -12,7 +12,6 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
         }),
-        .use_llvm = true,
     });
 
     const zlm = b.dependency("zlm", .{
@@ -30,7 +29,6 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .import_vulkan = true,
-        .shared = shared,
     });
 
     const zglfw_mod = zglfw.module("root");

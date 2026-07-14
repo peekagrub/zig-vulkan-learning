@@ -1,17 +1,17 @@
 const std = @import("std");
 const vk = @import("vulkan");
 
-pub fn StructureChain(ChainStruct: type) type {
-    const type_info = @typeInfo(ChainStruct);
+pub fn StructureChain(StructureFields: type) type {
+    const type_info = @typeInfo(StructureFields);
 
     if (type_info != .@"struct") {
-        @compileError(@typeName(ChainStruct) ++ " has to be a struct, got a " ++ @tagName(type_info));
+        @compileError(@typeName(StructureFields) ++ " has to be a struct, got a " ++ @tagName(type_info));
     }
 
     const fields = type_info.@"struct".fields;
 
     if (fields.len < 1) {
-        @compileError(@typeName(ChainStruct) ++ " has to have at least one field");
+        @compileError(@typeName(StructureFields) ++ " has to have at least one field");
     }
 
     comptime var field_names: [fields.len][]const u8 = [_][]const u8{""} ** fields.len;
