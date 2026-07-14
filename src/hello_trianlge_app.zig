@@ -203,12 +203,19 @@ pub const HelloTriangleApp = struct {
             .p_queue_priorities = @ptrCast(&queue_priority),
         };
 
+        const required_device_extensions = [_][:0]const u8{vk.extensions.khr_swapchain.name};
+
         const structure_chain = struct {
-            vulkan_1_1: vk.PhysicalDeviceVulkan11Features = .{
-                .shader_draw_parameters = .true,
+            device_create_info: vk.DeviceCreateInfo = .{
+                .queue_create_info_count = 1,
+                .enabled_extension_count = @intCast(required_device_extensions.len),
+                .pp_enabled_extension_names = @ptrCast(&required_device_extensions),
             },
             feature: vk.PhysicalDeviceFeatures2 = .{
                 .features = .{},
+            },
+            vulkan_1_1: vk.PhysicalDeviceVulkan11Features = .{
+                .shader_draw_parameters = .true,
             },
             vulkan_1_3: vk.PhysicalDeviceVulkan13Features = .{
                 .dynamic_rendering = .true,
@@ -218,19 +225,10 @@ pub const HelloTriangleApp = struct {
             },
         };
         var feature_chain = StructureChain(structure_chain){};
+        feature_chain.fields.device_create_info.p_queue_create_infos = @ptrCast(&device_queue_create_info);
         feature_chain.init_pointers();
 
-        const required_device_extensions = [_][:0]const u8{vk.extensions.khr_swapchain.name};
-
-        const device_create_info = vk.DeviceCreateInfo{
-            .p_next = feature_chain.head(),
-            .queue_create_info_count = 1,
-            .p_queue_create_infos = @ptrCast(&device_queue_create_info),
-            .enabled_extension_count = @intCast(required_device_extensions.len),
-            .pp_enabled_extension_names = @ptrCast(&required_device_extensions),
-        };
-
-        const device = try self.instance.createDevice(self.physical_device, &device_create_info, null);
+        const device = try self.instance.createDevice(self.physical_device, feature_chain.head(), null);
 
         const vkd = try self.allocator.create(vk.DeviceWrapper);
         errdefer self.allocator.destroy(vkd);
@@ -425,7 +423,7 @@ const VulkanLoaderState = struct {
     const Self = @This();
 
     available: bool = false,
-    handle: ?*anyopaque = undefined,
+    handle: ?*anyopaque = null,
     getInstanceProcAddress: ?vk.PfnGetInstanceProcAddr = null,
 
     fn init(self: *Self) !void {

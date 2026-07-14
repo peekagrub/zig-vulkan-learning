@@ -29,8 +29,8 @@ pub fn StructureChain(ChainStruct: type) type {
             @compileError("Field '" ++ field.name ++ "' has to be a struct, got a " ++ @tagName(field_info));
         } else if (!@hasField(field.type, "p_next")) {
             @compileError("Field '" ++ field.name ++ "' has to have a p_next field");
-        } else if (@FieldType(field.type, "p_next") != ?*anyopaque) {
-            @compileError("Field '" ++ field.name ++ "' has to have a p_next of type '?*anyopaque, found '" ++ @typeName(@FieldType(field.type, "p_next")) ++ "'");
+        } else if (@FieldType(field.type, "p_next") != ?*anyopaque and @FieldType(field.type, "p_next") != ?*const anyopaque) {
+            @compileError("Field '" ++ field.name ++ "' has to have a p_next of type '?*anyopaque' or '?*const anyopaque, found '" ++ @typeName(@FieldType(field.type, "p_next")) ++ "'");
         }
 
         field_names[i] = field.name;
