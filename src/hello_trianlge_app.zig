@@ -226,9 +226,8 @@ pub const HelloTriangleApp = struct {
                 .extended_dynamic_state = .true,
             },
         };
-        var feature_chain = StructureChain(StructureFields){};
+        const feature_chain = StructureChain(StructureFields).init();
         feature_chain.fields.device_create_info.p_queue_create_infos = @ptrCast(&device_queue_create_info);
-        feature_chain.init_pointers();
 
         const device = try self.instance.createDevice(self.physical_device, feature_chain.head(), null);
 
@@ -333,8 +332,7 @@ pub const HelloTriangleApp = struct {
             vulkan_1_3: vk.PhysicalDeviceVulkan13Features = .{},
             extended_dynamic_state: vk.PhysicalDeviceExtendedDynamicStateFeaturesEXT = .{},
         };
-        var feature_chain = StructureChain(StructureFields){};
-        feature_chain.init_pointers();
+        const feature_chain = StructureChain(StructureFields).init();
 
         self.instance.getPhysicalDeviceFeatures2(physical_device, feature_chain.head());
         const queue_families = try self.instance.getPhysicalDeviceQueueFamilyPropertiesAlloc(physical_device, self.allocator);

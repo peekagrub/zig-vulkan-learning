@@ -45,18 +45,34 @@ pub fn StructureChain(StructureFields: type) type {
     const ChainFields = @Struct(.auto, null, &field_names, &field_types, &field_attrs);
     return struct {
         const Self = @This();
+        var instance: Self = .{};
+
         fields: ChainFields = .{},
 
-        pub fn init_pointers(self: *Self) void {
-            inline for (fields, 0..) |*field, i| {
+        pub fn init() *Self {
+            instance = .{};
+
+            inline for (fields, 0..) |field, i| {
                 if (i < fields.len - 1) {
-                    @field(self.fields, field.name).p_next = &@field(self.fields, fields[i + 1].name);
+                    @field(instance.fields, field.name).p_next = &@field(instance.fields, fields[i + 1].name);
                 }
+            }
+
+            return &instance;
+        }
+
+        pub fn get(self: *Self, FieldType: type) *FieldType {
+            inline for (fields) |field| {
+                if (field.type == FieldType) {
+                    return &@field(self.fields, field.name);
+                }
+            } else {
+                @compileError("Couldn't find a field of type '" ++ @typeName(FieldType) ++ "'");
             }
         }
 
         pub fn head(self: *Self) *fields[0].type {
-            return &@field(self.fields, fields[0].name);
+            return self.get(fields[0].type);
         }
     };
 }
