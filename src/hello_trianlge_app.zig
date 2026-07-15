@@ -19,14 +19,21 @@ pub const HelloTriangleApp = struct {
     allocator: Allocator,
 
     window: *glfw.Window,
-    vkb: vk.BaseWrapper,
 
+    vkb: vk.BaseWrapper,
     instance: vk.InstanceProxy,
     debug_messenger: if (use_validation) vk.DebugUtilsMessengerEXT else void,
-    physical_device: vk.PhysicalDevice,
+    surface: vk.SurfaceKHR,
 
+    physical_device: vk.PhysicalDevice,
     device: vk.DeviceProxy,
-    graphics_queue: vk.Queue,
+
+    graphics_queue: vk.QueueProxy,
+
+    swapchain: vk.SwapchainKHR,
+    swapchain_images: []vk.Image,
+    swapchain_surface_format: vk.SurfaceFormatKHR,
+    swapchain_extent: vk.Extent2D,
 
     pub fn init(width: u16, height: u16, name: [:0]const u8, allocator: Allocator) !Self {
         var self: Self = undefined;
@@ -85,12 +92,21 @@ pub const HelloTriangleApp = struct {
             self.allocator.destroy(self.instance.wrapper);
         }
 
+        try self.createSurface();
+        errdefer self.instance.destroySurfaceKHR(self.surface, null);
+
         try self.pickPhysicalDevice();
 
         try self.createLogicalDevice();
         errdefer {
             self.device.destroyDevice(null);
             self.allocator.destroy(self.device.wrapper);
+        }
+
+        try self.createSwapchain();
+        errdefer {
+            self.allocator.free(self.swapchain_images);
+            self.device.destroySwapchainKHR(self.swapchain, null);
         }
     }
 
@@ -164,6 +180,10 @@ pub const HelloTriangleApp = struct {
         }
     }
 
+    fn createSurface(self: *Self) !void {
+        try glfw.createWindowSurface(self.instance.handle, self.window, null, &self.surface);
+    }
+
     fn pickPhysicalDevice(self: *Self) !void {
         const physical_devices = try self.instance.enumeratePhysicalDevicesAlloc(self.allocator);
         defer self.allocator.free(physical_devices);
@@ -190,9 +210,12 @@ pub const HelloTriangleApp = struct {
 
         const graphics_queue_family = blk: {
             for (queue_family_properties, 0..) |properties, i| {
-                const family: u32 = @intCast(i);
-                if (properties.queue_flags.graphics_bit) {
-                    break :blk family;
+                const family_index: u32 = @intCast(i);
+
+                const supports_surface = self.instance.getPhysicalDeviceSurfaceSupportKHR(self.physical_device, family_index, self.surface) catch .false;
+
+                if (properties.queue_flags.graphics_bit and supports_surface == .true) {
+                    break :blk family_index;
                 }
             } else unreachable;
         };
@@ -239,7 +262,103 @@ pub const HelloTriangleApp = struct {
         self.device = .init(device, vkd);
         errdefer self.device.destroyDevice(null);
 
-        self.graphics_queue = self.device.getDeviceQueue(graphics_queue_family, 0);
+        const graphics_queue = self.device.getDeviceQueue(graphics_queue_family, 0);
+
+        self.graphics_queue = .init(graphics_queue, self.device.wrapper);
+    }
+
+    fn createSwapchain(self: *Self) !void {
+        const surface_capabilities = try self.instance.getPhysicalDeviceSurfaceCapabilitiesKHR(self.physical_device, self.surface);
+        const extent = self.chooswSwapExtent(surface_capabilities);
+        const min_image_count = chooseSwapMinImageCount(surface_capabilities);
+
+        const available_formats = try self.instance.getPhysicalDeviceSurfaceFormatsAllocKHR(self.physical_device, self.surface, self.allocator);
+        defer self.allocator.free(available_formats);
+        const surface_format = chooseSwapSurfaceFormat(available_formats);
+
+        const available_present_modes = try self.instance.getPhysicalDeviceSurfacePresentModesAllocKHR(self.physical_device, self.surface, self.allocator);
+        defer self.allocator.free(available_present_modes);
+        const present_mode = chooseSwapPresentMode(available_present_modes);
+
+        const swapchain_create_info = vk.SwapchainCreateInfoKHR{
+            .surface = self.surface,
+            .min_image_count = min_image_count,
+            .image_format = surface_format.format,
+            .image_color_space = surface_format.color_space,
+            .image_extent = extent,
+            .image_array_layers = 1,
+            .image_usage = .{ .color_attachment_bit = true },
+            .image_sharing_mode = .exclusive,
+            .pre_transform = surface_capabilities.current_transform,
+            .composite_alpha = .{ .opaque_bit_khr = true },
+            .present_mode = present_mode,
+            .clipped = .true,
+        };
+
+        self.swapchain = try self.device.createSwapchainKHR(&swapchain_create_info, null);
+        errdefer self.device.destroySwapchainKHR(self.swapchain, null);
+
+        self.swapchain_images = try self.device.getSwapchainImagesAllocKHR(self.swapchain, self.allocator);
+        errdefer self.allocator.free(self.swapchain_images);
+
+        self.swapchain_surface_format = surface_format;
+        self.swapchain_extent = extent;
+    }
+
+    fn chooswSwapExtent(self: *const Self, capabilities: vk.SurfaceCapabilitiesKHR) vk.Extent2D {
+        if (capabilities.current_extent.width != std.math.maxInt(u32)) {
+            return capabilities.current_extent;
+        }
+
+        return blk: {
+            const framebuffer_size = self.window.getFramebufferSize();
+            const extent = vk.Extent2D{ .width = @intCast(framebuffer_size[0]), .height = @intCast(framebuffer_size[1]) };
+
+            break :blk vk.Extent2D{
+                .width = std.math.clamp(extent.width, capabilities.min_image_extent.width, capabilities.max_image_extent.width),
+                .height = std.math.clamp(extent.height, capabilities.min_image_extent.height, capabilities.max_image_extent.height),
+            };
+        };
+    }
+
+    fn chooseSwapMinImageCount(capabilities: vk.SurfaceCapabilitiesKHR) u32 {
+        if (0 < capabilities.max_image_count and capabilities.max_image_count < capabilities.min_image_count) {
+            return capabilities.max_image_count;
+        } else {
+            return @max(3, capabilities.min_image_count);
+        }
+    }
+
+    fn chooseSwapSurfaceFormat(available_formats: []const vk.SurfaceFormatKHR) vk.SurfaceFormatKHR {
+        debug.assert(available_formats.len > 0);
+
+        const found_format = blk: {
+            for (available_formats) |format| {
+                if (format.format == .b8g8r8a8_srgb and format.color_space == .srgb_nonlinear_khr) {
+                    break :blk format;
+                }
+            } else {
+                break :blk available_formats[0];
+            }
+        };
+
+        return found_format;
+    }
+
+    fn chooseSwapPresentMode(available_present_modes: []vk.PresentModeKHR) vk.PresentModeKHR {
+        debug.assert(available_present_modes.len > 0);
+
+        const found_present_mode: vk.PresentModeKHR = blk: {
+            for (available_present_modes) |present_mode| {
+                if (present_mode == .mailbox_khr) {
+                    break :blk present_mode;
+                }
+            } else {
+                break :blk .fifo_khr;
+            }
+        };
+
+        return found_present_mode;
     }
 
     fn getRequiredInstanceExtensions(self: *const Self) !std.ArrayList([*:0]const u8) {
@@ -347,8 +466,12 @@ pub const HelloTriangleApp = struct {
         }
 
         const supports_graphics = blk: {
-            for (queue_families) |queue_family| {
-                if (queue_family.queue_flags.graphics_bit) {
+            for (queue_families, 0..) |queue_family, i| {
+                const family_index: u32 = @intCast(i);
+
+                const supports_surface = self.instance.getPhysicalDeviceSurfaceSupportKHR(physical_device, family_index, self.surface) catch .false;
+
+                if (queue_family.queue_flags.graphics_bit and supports_surface == .true) {
                     break :blk true;
                 }
             } else {
@@ -409,8 +532,13 @@ pub const HelloTriangleApp = struct {
             self.instance.destroyDebugUtilsMessengerEXT(self.debug_messenger, null);
         }
 
+        self.allocator.free(self.swapchain_images);
+        self.device.destroySwapchainKHR(self.swapchain, null);
+
         self.device.destroyDevice(null);
         self.allocator.destroy(self.device.wrapper);
+
+        self.instance.destroySurfaceKHR(self.surface, null);
 
         self.instance.destroyInstance(null);
         self.allocator.destroy(self.instance.wrapper);
