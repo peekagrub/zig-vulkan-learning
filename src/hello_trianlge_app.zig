@@ -9,6 +9,7 @@ const util = @import("util.zig");
 
 const Allocator = std.mem.Allocator;
 const StructureChain = util.StructureChain;
+const chain_structures = util.chain_structures;
 
 const use_validation: bool = builtin.mode == .Debug;
 const use_custom_proc: bool = builtin.os.tag == .linux;
@@ -228,7 +229,7 @@ pub const HelloTriangleApp = struct {
             .p_queue_priorities = @ptrCast(&queue_priority),
         };
 
-        const StructureFields = struct {
+        var feature_chain = struct {
             feature: vk.PhysicalDeviceFeatures2 = .{
                 .features = .{},
             },
@@ -241,13 +242,13 @@ pub const HelloTriangleApp = struct {
             extended_dynamic_state: vk.PhysicalDeviceExtendedDynamicStateFeaturesEXT = .{
                 .extended_dynamic_state = .true,
             },
-        };
-        const feature_chain = StructureChain(StructureFields).init();
+        }{};
+        chain_structures(&feature_chain);
 
         const required_device_extensions = [_][:0]const u8{vk.extensions.khr_swapchain.name};
 
         const device_create_info: vk.DeviceCreateInfo = .{
-            .p_next = feature_chain.head(),
+            .p_next = &feature_chain.feature,
             .queue_create_info_count = 1,
             .p_queue_create_infos = @ptrCast(&device_queue_create_info),
             .enabled_extension_count = @intCast(required_device_extensions.len),
@@ -447,15 +448,15 @@ pub const HelloTriangleApp = struct {
     fn isDeviceSuitable(self: *const Self, physical_device: vk.PhysicalDevice) !bool {
         const properties = self.instance.getPhysicalDeviceProperties(physical_device);
 
-        const StructureFields = struct {
+        var feature_chain = struct {
             feature: vk.PhysicalDeviceFeatures2 = .{ .features = .{} },
             vulkan_1_1: vk.PhysicalDeviceVulkan11Features = .{},
             vulkan_1_3: vk.PhysicalDeviceVulkan13Features = .{},
             extended_dynamic_state: vk.PhysicalDeviceExtendedDynamicStateFeaturesEXT = .{},
-        };
-        const feature_chain = StructureChain(StructureFields).init();
+        }{};
+        chain_structures(&feature_chain);
 
-        self.instance.getPhysicalDeviceFeatures2(physical_device, feature_chain.head());
+        self.instance.getPhysicalDeviceFeatures2(physical_device, &feature_chain.feature);
         const queue_families = try self.instance.getPhysicalDeviceQueueFamilyPropertiesAlloc(physical_device, self.allocator);
         defer self.allocator.free(queue_families);
 
@@ -508,7 +509,7 @@ pub const HelloTriangleApp = struct {
             }
         }
 
-        const supports_required_features = feature_chain.fields.vulkan_1_1.shader_draw_parameters == .true and feature_chain.fields.vulkan_1_3.dynamic_rendering == .true and feature_chain.fields.extended_dynamic_state.extended_dynamic_state == .true;
+        const supports_required_features = feature_chain.vulkan_1_1.shader_draw_parameters == .true and feature_chain.vulkan_1_3.dynamic_rendering == .true and feature_chain.extended_dynamic_state.extended_dynamic_state == .true;
         if (!supports_required_features) {
             std.log.debug("Device doesn't support the required features", .{});
             std.log.debug("Found features: {}", .{feature_chain});

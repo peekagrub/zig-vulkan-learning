@@ -76,3 +76,45 @@ pub fn StructureChain(StructureFields: type) type {
         }
     };
 }
+
+pub fn chain_structures(structures: anytype) void {
+    const T = @TypeOf(structures);
+    const type_info = @typeInfo(T);
+
+    if (type_info != .pointer) {
+        @compileError(@typeName(T) ++ " has to be a pointer to a struct, got a " ++ @tagName(type_info));
+    }
+
+    const Child = type_info.pointer.child;
+    const child_info = @typeInfo(Child);
+
+    if (child_info != .@"struct") {
+        @compileError(@typeName(T) ++ " has to be a struct, got a " ++ @tagName(child_info));
+    }
+
+    const fields = child_info.@"struct".fields;
+
+    if (fields.len < 1) {
+        @compileError(@typeName(Child) ++ " has to have at least one field");
+    }
+
+    comptime var i: usize = fields.len;
+    var prev: ?*anyopaque = null;
+    inline while (i > 0) {
+        i -= 1;
+
+        const field = fields[i];
+        const field_info = @typeInfo(field.type);
+
+        if (field_info != .@"struct") {
+            @compileError("Field '" ++ field.name ++ "' has to be a struct, got a " ++ @tagName(field_info));
+        } else if (!@hasField(field.type, "p_next")) {
+            @compileError("Field '" ++ field.name ++ "' has to have a p_next field");
+        } else if (@FieldType(field.type, "p_next") != ?*anyopaque and @FieldType(field.type, "p_next") != ?*const anyopaque) {
+            @compileError("Field '" ++ field.name ++ "' has to have a p_next of type '?*anyopaque' or '?*const anyopaque, found '" ++ @typeName(@FieldType(field.type, "p_next")) ++ "'");
+        }
+
+        @field(structures, field.name).p_next = prev;
+        prev = &@field(structures, field.name);
+    }
+}
