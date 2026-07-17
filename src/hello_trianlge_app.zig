@@ -7,6 +7,7 @@ const glfw = @import("glfw");
 const util = @import("util.zig");
 
 const Allocator = std.mem.Allocator;
+const Io = std.Io;
 const StructureChain = util.StructureChain;
 const chain_structures = util.chain_structures;
 
@@ -36,14 +37,17 @@ pub const HelloTriangleApp = struct {
     swapchain_extent: vk.Extent2D,
     swapchain_image_views: []vk.ImageView,
 
-    pub fn init(width: u16, height: u16, name: [:0]const u8, allocator: Allocator) !Self {
+    pipeline_layout: vk.PipelineLayout,
+    graphics_pipeline: vk.Pipeline,
+
+    pub fn init(width: u16, height: u16, name: [:0]const u8, allocator: Allocator, io: Io) !Self {
         var self: Self = undefined;
         self.allocator = allocator;
 
         try self.initWindow(width, height, name);
         errdefer self.deinitWindow();
 
-        try self.initVulkan();
+        try self.initVulkan(io);
         errdefer self.deinitVulkan();
 
         return self;
@@ -78,7 +82,7 @@ pub const HelloTriangleApp = struct {
         errdefer self.window.destroy();
     }
 
-    fn initVulkan(self: *Self) !void {
+    fn initVulkan(self: *Self, io: Io) !void {
         if (use_custom_proc) {
             try vk_loader.init();
             errdefer vk_loader.deinit();
@@ -116,6 +120,12 @@ pub const HelloTriangleApp = struct {
                 self.device.destroyImageView(image_view, null);
             }
             self.allocator.free(self.swapchain_image_views);
+        }
+
+        try self.createGraphicsPipeline(io);
+        errdefer {
+            self.device.destroyPipeline(self.graphics_pipeline, null);
+            self.device.destroyPipelineLayout(self.pipeline_layout, null);
         }
     }
 
@@ -351,6 +361,131 @@ pub const HelloTriangleApp = struct {
         }
     }
 
+    fn createGraphicsPipeline(self: *Self, io: Io) !void {
+        const shader = try Io.Dir.readFileAlloc(Io.Dir.cwd(), io, "shaders/slang.spv", self.allocator, .unlimited);
+        defer self.allocator.free(shader);
+
+        const shader_module = try self.createShaderModule(shader);
+        defer self.device.destroyShaderModule(shader_module, null);
+
+        const shader_stages: []const vk.PipelineShaderStageCreateInfo = &.{
+            .{
+                .stage = .{ .vertex_bit = true },
+                .module = shader_module,
+                .p_name = "vertMain",
+            },
+            .{
+                .stage = .{ .fragment_bit = true },
+                .module = shader_module,
+                .p_name = "fragMain",
+            },
+        };
+
+        const dynamic_states = [_]vk.DynamicState{ .viewport, .scissor };
+        const dynamic_state = vk.PipelineDynamicStateCreateInfo{
+            .dynamic_state_count = @intCast(dynamic_states.len),
+            .p_dynamic_states = @ptrCast(&dynamic_states),
+        };
+
+        const vertex_input_state = vk.PipelineVertexInputStateCreateInfo{};
+
+        const input_assembly_state = vk.PipelineInputAssemblyStateCreateInfo{
+            .topology = .triangle_list,
+            .primitive_restart_enable = .false,
+        };
+
+        const viewport_state = vk.PipelineViewportStateCreateInfo{
+            .viewport_count = 1,
+            .scissor_count = 1,
+        };
+
+        const rasterizer = vk.PipelineRasterizationStateCreateInfo{
+            .depth_clamp_enable = .false,
+            .rasterizer_discard_enable = .false,
+            .polygon_mode = .fill,
+            .cull_mode = .{ .back_bit = true },
+            .front_face = .clockwise,
+            .depth_bias_enable = .false,
+            .depth_bias_constant_factor = 0,
+            .depth_bias_clamp = 0,
+            .depth_bias_slope_factor = 0,
+            .line_width = 1.0,
+        };
+
+        const multisampling = vk.PipelineMultisampleStateCreateInfo{
+            .rasterization_samples = .{ .@"1_bit" = true },
+            .sample_shading_enable = .false,
+            .min_sample_shading = 1,
+            .alpha_to_coverage_enable = .false,
+            .alpha_to_one_enable = .false,
+        };
+
+        const color_blend_attachment = vk.PipelineColorBlendAttachmentState{
+            .blend_enable = .false,
+            .src_color_blend_factor = .zero,
+            .dst_color_blend_factor = .zero,
+            .color_blend_op = .add,
+            .src_alpha_blend_factor = .zero,
+            .dst_alpha_blend_factor = .zero,
+            .alpha_blend_op = .add,
+            .color_write_mask = .{ .r_bit = true, .g_bit = true, .b_bit = true, .a_bit = true },
+        };
+
+        const color_blending = vk.PipelineColorBlendStateCreateInfo{
+            .logic_op_enable = .false,
+            .logic_op = .copy,
+            .attachment_count = 1,
+            .p_attachments = @ptrCast(&color_blend_attachment),
+            .blend_constants = [_]f32{ 0, 0, 0, 0 },
+        };
+
+        const pipeline_layout_info = vk.PipelineLayoutCreateInfo{
+            .set_layout_count = 0,
+            .push_constant_range_count = 0,
+        };
+
+        self.pipeline_layout = try self.device.createPipelineLayout(&pipeline_layout_info, null);
+        errdefer self.device.destroyPipelineLayout(self.pipeline_layout, null);
+
+        var pipeline_create_chain = .{
+            .graphics_pipeline = vk.GraphicsPipelineCreateInfo{
+                .stage_count = 2,
+                .p_stages = shader_stages.ptr,
+                .p_vertex_input_state = &vertex_input_state,
+                .p_input_assembly_state = &input_assembly_state,
+                .p_viewport_state = &viewport_state,
+                .p_rasterization_state = &rasterizer,
+                .p_multisample_state = &multisampling,
+                .p_color_blend_state = &color_blending,
+                .p_dynamic_state = &dynamic_state,
+                .layout = self.pipeline_layout,
+                .subpass = 0,
+                .base_pipeline_handle = .null_handle,
+                .base_pipeline_index = -1,
+            },
+            .rendering = vk.PipelineRenderingCreateInfo{
+                .view_mask = 0,
+                .color_attachment_count = 1,
+                .p_color_attachment_formats = @ptrCast(&self.swapchain_surface_format.format),
+                .depth_attachment_format = .undefined,
+                .stencil_attachment_format = .undefined,
+            },
+        };
+        chain_structures(&pipeline_create_chain);
+
+        _ = try self.device.createGraphicsPipelines(.null_handle, @ptrCast(&pipeline_create_chain.graphics_pipeline), null, @ptrCast(&self.graphics_pipeline));
+        errdefer self.device.destroyPipeline(self.graphics_pipeline, null);
+    }
+
+    fn createShaderModule(self: *const Self, code: []const u8) !vk.ShaderModule {
+        const shader_create_info = vk.ShaderModuleCreateInfo{
+            .code_size = @intCast(code.len),
+            .p_code = @ptrCast(@alignCast(code.ptr)),
+        };
+
+        return self.device.createShaderModule(&shader_create_info, null);
+    }
+
     fn chooswSwapExtent(self: *const Self, capabilities: vk.SurfaceCapabilitiesKHR) vk.Extent2D {
         if (capabilities.current_extent.width != std.math.maxInt(u32)) {
             return capabilities.current_extent;
@@ -376,7 +511,7 @@ pub const HelloTriangleApp = struct {
     }
 
     fn chooseSwapSurfaceFormat(available_formats: []const vk.SurfaceFormatKHR) vk.SurfaceFormatKHR {
-        debug.assert(available_formats.len > 0);
+        std.debug.assert(available_formats.len > 0);
 
         const found_format = blk: {
             for (available_formats) |format| {
@@ -392,7 +527,7 @@ pub const HelloTriangleApp = struct {
     }
 
     fn chooseSwapPresentMode(available_present_modes: []vk.PresentModeKHR) vk.PresentModeKHR {
-        debug.assert(available_present_modes.len > 0);
+        std.debug.assert(available_present_modes.len > 0);
 
         const found_present_mode: vk.PresentModeKHR = blk: {
             for (available_present_modes) |present_mode| {
@@ -574,9 +709,8 @@ pub const HelloTriangleApp = struct {
     }
 
     fn deinitVulkan(self: Self) void {
-        if (use_validation) {
-            self.instance.destroyDebugUtilsMessengerEXT(self.debug_messenger, null);
-        }
+        self.device.destroyPipeline(self.graphics_pipeline, null);
+        self.device.destroyPipelineLayout(self.pipeline_layout, null);
 
         for (self.swapchain_image_views) |image_view| {
             self.device.destroyImageView(image_view, null);
@@ -590,6 +724,10 @@ pub const HelloTriangleApp = struct {
         self.allocator.destroy(self.device.wrapper);
 
         self.instance.destroySurfaceKHR(self.surface, null);
+
+        if (use_validation) {
+            self.instance.destroyDebugUtilsMessengerEXT(self.debug_messenger, null);
+        }
 
         self.instance.destroyInstance(null);
         self.allocator.destroy(self.instance.wrapper);

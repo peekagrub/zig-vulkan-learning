@@ -45,11 +45,15 @@ pub fn build(b: *std.Build) void {
     }
     exe.root_module.addImport("vulkan", vulkan);
 
+    compileShaders(b);
+
     b.installArtifact(exe);
 
     const run_step = b.step("run", "Run the app");
 
     const run_cmd = b.addRunArtifact(exe);
+    run_cmd.setCwd(b.path("zig-out/bin"));
+
     run_step.dependOn(&run_cmd.step);
 
     run_cmd.step.dependOn(b.getInstallStep());
@@ -57,4 +61,28 @@ pub fn build(b: *std.Build) void {
     if (b.args) |args| {
         run_cmd.addArgs(args);
     }
+}
+
+fn compileShaders(b: *std.Build) void {
+    const shader_cmd = b.addSystemCommand(&.{
+        "slangc",
+        "-target",
+        "spirv",
+        "-profile",
+        "spirv_1_4",
+        "-emit-spirv-directly",
+        "-fvk-use-entrypoint-name",
+        "-entry",
+        "vertMain",
+        "-entry",
+        "fragMain",
+        "-o",
+    });
+    const shader_spriv = shader_cmd.addOutputFileArg("slang.spv");
+    shader_cmd.addFileArg(b.path("shaders/shader.slang"));
+
+    const shader_install = b.addInstallBinFile(shader_spriv, "shaders/slang.spv");
+
+    shader_install.step.dependOn(&shader_cmd.step);
+    b.getInstallStep().dependOn(&shader_install.step);
 }
