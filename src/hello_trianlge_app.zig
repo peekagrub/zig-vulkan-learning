@@ -1,6 +1,5 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const debug = std.debug;
 
 const vk = @import("vulkan");
 const glfw = @import("glfw");
@@ -35,6 +34,7 @@ pub const HelloTriangleApp = struct {
     swapchain_images: []vk.Image,
     swapchain_surface_format: vk.SurfaceFormatKHR,
     swapchain_extent: vk.Extent2D,
+    swapchain_image_views: []vk.ImageView,
 
     pub fn init(width: u16, height: u16, name: [:0]const u8, allocator: Allocator) !Self {
         var self: Self = undefined;
@@ -108,6 +108,14 @@ pub const HelloTriangleApp = struct {
         errdefer {
             self.allocator.free(self.swapchain_images);
             self.device.destroySwapchainKHR(self.swapchain, null);
+        }
+
+        try self.createImageViews();
+        errdefer {
+            for (self.swapchain_image_views) |image_view| {
+                self.device.destroyImageView(image_view, null);
+            }
+            self.allocator.free(self.swapchain_image_views);
         }
     }
 
@@ -304,6 +312,43 @@ pub const HelloTriangleApp = struct {
 
         self.swapchain_surface_format = surface_format;
         self.swapchain_extent = extent;
+    }
+
+    fn createImageViews(self: *Self) !void {
+        self.swapchain_image_views = try self.allocator.alloc(vk.ImageView, self.swapchain_images.len);
+        errdefer {
+            for (self.swapchain_image_views) |image_view| {
+                if (image_view != .null_handle) {
+                    self.device.destroyImageView(image_view, null);
+                } else break;
+            }
+            self.allocator.free(self.swapchain_image_views);
+        }
+        @memset(self.swapchain_image_views, .null_handle);
+
+        var image_view_create_info = vk.ImageViewCreateInfo{
+            .view_type = .@"2d",
+            .format = self.swapchain_surface_format.format,
+            .subresource_range = .{
+                .aspect_mask = .{ .color_bit = true },
+                .base_mip_level = 0,
+                .level_count = 1,
+                .base_array_layer = 0,
+                .layer_count = 1,
+            },
+            .components = .{
+                .r = .identity,
+                .g = .identity,
+                .b = .identity,
+                .a = .identity,
+            },
+            .image = .null_handle,
+        };
+
+        for (self.swapchain_images, 0..) |image, i| {
+            image_view_create_info.image = image;
+            self.swapchain_image_views[i] = try self.device.createImageView(&image_view_create_info, null);
+        }
     }
 
     fn chooswSwapExtent(self: *const Self, capabilities: vk.SurfaceCapabilitiesKHR) vk.Extent2D {
@@ -532,6 +577,11 @@ pub const HelloTriangleApp = struct {
         if (use_validation) {
             self.instance.destroyDebugUtilsMessengerEXT(self.debug_messenger, null);
         }
+
+        for (self.swapchain_image_views) |image_view| {
+            self.device.destroyImageView(image_view, null);
+        }
+        self.allocator.free(self.swapchain_image_views);
 
         self.allocator.free(self.swapchain_images);
         self.device.destroySwapchainKHR(self.swapchain, null);
