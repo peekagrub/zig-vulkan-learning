@@ -50,6 +50,8 @@ pub const HelloTriangleApp = struct {
     draw_fences: [max_frames_in_flight]vk.Fence = [1]vk.Fence{.null_handle} ** max_frames_in_flight,
     frame_index: usize = 0,
 
+    framebuffer_resized: bool = false,
+
     pub fn init(width: u16, height: u16, name: [:0]const u8, allocator: Allocator, io: Io) !Self {
         var self: Self = .{ .allocator = allocator };
         self.allocator = allocator;
@@ -65,6 +67,8 @@ pub const HelloTriangleApp = struct {
 
     pub fn run(self: *Self) !void {
         std.log.info("Running app", .{});
+
+        self.window.setUserPointer(self);
 
         while (!self.window.shouldClose()) {
             glfw.pollEvents();
@@ -87,10 +91,17 @@ pub const HelloTriangleApp = struct {
         }
 
         glfw.windowHint(.client_api, .no_api);
-        glfw.windowHint(.resizable, false);
+        glfw.windowHint(.resizable, true);
 
         self.window = try glfw.Window.create(@intCast(width), @intCast(height), name, null, null);
         errdefer self.window.destroy();
+
+        _ = self.window.setFramebufferSizeCallback(&framebuferResizeCallback);
+    }
+
+    fn framebuferResizeCallback(window: *glfw.Window, _: c_int, _: c_int) callconv(.c) void {
+        const self = window.getUserPointer(Self).?;
+        self.framebuffer_resized = true;
     }
 
     fn initVulkan(self: *Self, io: Io) !void {
@@ -675,20 +686,20 @@ pub const HelloTriangleApp = struct {
     }
 
     fn drawFrame(self: *Self) !void {
-        defer self.frame_index = (self.frame_index + 1) % max_frames_in_flight;
+        _ = try self.device.waitForFences(&.{self.draw_fences[self.frame_index]}, .true, std.math.maxInt(u64));
 
-        const fence_result = try self.device.waitForFences(&.{self.draw_fences[self.frame_index]}, .true, std.math.maxInt(u64));
-        if (fence_result != .success) {
-            std.log.err("Failed waiting on draw fence", .{});
-            return error.FenceError;
-        }
+        const aquire_result = self.device.acquireNextImageKHR(self.swapchain, std.math.maxInt(u64), self.present_complete_semas[self.frame_index], .null_handle) catch |err| {
+            if (err == error.OutOfDateKHR) {
+                try self.recreateSwapchain();
+                return;
+            } else {
+                std.log.err("Failed to aquire the next swapchain image", .{});
+                return err;
+            }
+        };
         try self.device.resetFences(&.{self.draw_fences[self.frame_index]});
 
-        const aquire_result = try self.device.acquireNextImageKHR(self.swapchain, std.math.maxInt(u64), self.present_complete_semas[self.frame_index], .null_handle);
-        if (aquire_result.result != .success) {
-            std.log.err("Failed to aquire the next swapchain image", .{});
-            return error.SwapchainError;
-        }
+        defer self.frame_index = (self.frame_index + 1) % max_frames_in_flight;
 
         try self.recordCommandBuffer(aquire_result.image_index);
 
@@ -713,14 +724,23 @@ pub const HelloTriangleApp = struct {
             .p_swapchains = &.{self.swapchain},
             .p_image_indices = &.{aquire_result.image_index},
         };
-        const result = try self.graphics_queue.presentKHR(&present_info_khr);
-        if (result == .suboptimal_khr) {
-            std.log.info("Suboptimal swapchain", .{});
+        const result = self.graphics_queue.presentKHR(&present_info_khr) catch |err| {
+            if (err == error.OutOfDateKHR) {
+                try self.recreateSwapchain();
+                return;
+            } else {
+                std.log.err("Failed to aquire the next swapchain image", .{});
+                return err;
+            }
+        };
+        if (result == .suboptimal_khr or self.framebuffer_resized) {
+            try self.recreateSwapchain();
         }
     }
 
     fn recreateSwapchain(self: *Self) !void {
-        try self.device.deviceWaitIdle();
+        std.log.info("Recreating swapchain", .{});
+        defer self.framebuffer_resized = false;
 
         self.deinitSwapchain();
 
