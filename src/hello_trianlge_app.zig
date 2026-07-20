@@ -710,6 +710,15 @@ pub const HelloTriangleApp = struct {
         }
     }
 
+    fn recreateSwapchain(self: *Self) !void {
+        try self.device.deviceWaitIdle();
+
+        self.deinitSwapchain();
+
+        try self.createSwapchain();
+        try self.createImageViews();
+    }
+
     fn createShaderModule(self: *const Self, code: []const u8) !vk.ShaderModule {
         const shader_create_info = vk.ShaderModuleCreateInfo{
             .code_size = @intCast(code.len),
@@ -941,7 +950,17 @@ pub const HelloTriangleApp = struct {
         glfw.terminate();
     }
 
-    fn deinitVulkan(self: *Self) void {
+    fn deinitSwapchain(self: *const Self) void {
+        for (self.swapchain_image_views) |image_view| {
+            self.device.destroyImageView(image_view, null);
+        }
+        self.allocator.free(self.swapchain_image_views);
+
+        self.allocator.free(self.swapchain_images);
+        self.device.destroySwapchainKHR(self.swapchain, null);
+    }
+
+    fn deinitVulkan(self: *const Self) void {
         self.graphics_queue.waitIdle() catch {};
         self.device.deviceWaitIdle() catch {};
 
@@ -961,13 +980,7 @@ pub const HelloTriangleApp = struct {
         self.device.destroyPipeline(self.graphics_pipeline, null);
         self.device.destroyPipelineLayout(self.pipeline_layout, null);
 
-        for (self.swapchain_image_views) |image_view| {
-            self.device.destroyImageView(image_view, null);
-        }
-        self.allocator.free(self.swapchain_image_views);
-
-        self.allocator.free(self.swapchain_images);
-        self.device.destroySwapchainKHR(self.swapchain, null);
+        self.deinitSwapchain();
 
         self.device.destroyDevice(null);
         self.allocator.destroy(self.device.wrapper);
