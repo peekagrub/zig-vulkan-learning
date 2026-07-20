@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 
 const vk = @import("vulkan");
 const glfw = @import("glfw");
@@ -13,6 +14,7 @@ const chain_structures = util.chain_structures;
 
 const use_validation: bool = builtin.mode == .Debug;
 const use_custom_proc: bool = builtin.os.tag == .linux;
+const max_frames_in_flight: comptime_int = 2;
 
 pub const HelloTriangleApp = struct {
     const Self = @This();
@@ -29,6 +31,7 @@ pub const HelloTriangleApp = struct {
     physical_device: vk.PhysicalDevice,
     device: vk.DeviceProxy,
 
+    graphics_queue_index: u32,
     graphics_queue: vk.QueueProxy,
 
     swapchain: vk.SwapchainKHR,
@@ -39,6 +42,13 @@ pub const HelloTriangleApp = struct {
 
     pipeline_layout: vk.PipelineLayout,
     graphics_pipeline: vk.Pipeline,
+    command_pool: vk.CommandPool,
+    command_buffers: [max_frames_in_flight]vk.CommandBuffer,
+
+    present_complete_semas: [max_frames_in_flight]vk.Semaphore,
+    render_finished_semas: std.ArrayListUnmanaged(vk.Semaphore),
+    draw_fences: [max_frames_in_flight]vk.Fence,
+    frame_index: usize = 0,
 
     pub fn init(width: u16, height: u16, name: [:0]const u8, allocator: Allocator, io: Io) !Self {
         var self: Self = undefined;
@@ -53,15 +63,18 @@ pub const HelloTriangleApp = struct {
         return self;
     }
 
-    pub fn run(self: Self) void {
+    pub fn run(self: *Self) !void {
         std.log.info("Running app", .{});
+
+        self.frame_index = 0;
 
         while (!self.window.shouldClose()) {
             glfw.pollEvents();
+            try self.drawFrame();
         }
     }
 
-    pub fn deinit(self: Self) void {
+    pub fn deinit(self: *Self) void {
         self.deinitVulkan();
         self.deinitWindow();
     }
@@ -126,6 +139,19 @@ pub const HelloTriangleApp = struct {
         errdefer {
             self.device.destroyPipeline(self.graphics_pipeline, null);
             self.device.destroyPipelineLayout(self.pipeline_layout, null);
+        }
+
+        try self.createCommandPool();
+        errdefer self.device.destroyCommandPool(self.command_pool, null);
+
+        try self.createCommandBuffers();
+        errdefer self.device.freeCommandBuffers(self.command_pool, @ptrCast(&self.command_buffers));
+
+        try self.createSyncObjects();
+        errdefer {
+            errdefer self.device.destroySemaphore(self.present_complete_semas, null);
+            errdefer self.device.destroySemaphore(self.render_finished_semas, null);
+            errdefer self.device.destroyFence(self.draw_fences, null);
         }
     }
 
@@ -227,7 +253,7 @@ pub const HelloTriangleApp = struct {
         const queue_family_properties = try self.instance.getPhysicalDeviceQueueFamilyPropertiesAlloc(self.physical_device, self.allocator);
         defer self.allocator.free(queue_family_properties);
 
-        const graphics_queue_family = blk: {
+        self.graphics_queue_index = blk: {
             for (queue_family_properties, 0..) |properties, i| {
                 const family_index: u32 = @intCast(i);
 
@@ -242,9 +268,9 @@ pub const HelloTriangleApp = struct {
         const queue_priority: f32 = 0.5;
 
         const device_queue_create_info = vk.DeviceQueueCreateInfo{
-            .queue_family_index = graphics_queue_family,
+            .queue_family_index = self.graphics_queue_index,
             .queue_count = 1,
-            .p_queue_priorities = @ptrCast(&queue_priority),
+            .p_queue_priorities = &.{queue_priority},
         };
 
         var feature_chain = struct {
@@ -255,6 +281,7 @@ pub const HelloTriangleApp = struct {
                 .shader_draw_parameters = .true,
             },
             vulkan_1_3: vk.PhysicalDeviceVulkan13Features = .{
+                .synchronization_2 = .true,
                 .dynamic_rendering = .true,
             },
             extended_dynamic_state: vk.PhysicalDeviceExtendedDynamicStateFeaturesEXT = .{
@@ -268,7 +295,7 @@ pub const HelloTriangleApp = struct {
         const device_create_info: vk.DeviceCreateInfo = .{
             .p_next = &feature_chain.feature,
             .queue_create_info_count = 1,
-            .p_queue_create_infos = @ptrCast(&device_queue_create_info),
+            .p_queue_create_infos = &.{device_queue_create_info},
             .enabled_extension_count = @intCast(required_device_extensions.len),
             .pp_enabled_extension_names = @ptrCast(&required_device_extensions),
         };
@@ -281,7 +308,7 @@ pub const HelloTriangleApp = struct {
         self.device = .init(device, vkd);
         errdefer self.device.destroyDevice(null);
 
-        const graphics_queue = self.device.getDeviceQueue(graphics_queue_family, 0);
+        const graphics_queue = self.device.getDeviceQueue(self.graphics_queue_index, 0);
 
         self.graphics_queue = .init(graphics_queue, self.device.wrapper);
     }
@@ -362,7 +389,12 @@ pub const HelloTriangleApp = struct {
     }
 
     fn createGraphicsPipeline(self: *Self, io: Io) !void {
-        const shader = try Io.Dir.readFileAlloc(Io.Dir.cwd(), io, "shaders/slang.spv", self.allocator, .unlimited);
+        const shader_path = if (build_options.zig_shader)
+            "shaders/zig.spv"
+        else
+            "shaders/slang.spv";
+
+        const shader = try Io.Dir.readFileAlloc(Io.Dir.cwd(), io, shader_path, self.allocator, .unlimited);
         defer self.allocator.free(shader);
 
         const shader_module = try self.createShaderModule(shader);
@@ -384,7 +416,7 @@ pub const HelloTriangleApp = struct {
         const dynamic_states = [_]vk.DynamicState{ .viewport, .scissor };
         const dynamic_state = vk.PipelineDynamicStateCreateInfo{
             .dynamic_state_count = @intCast(dynamic_states.len),
-            .p_dynamic_states = @ptrCast(&dynamic_states),
+            .p_dynamic_states = (&dynamic_states).ptr,
         };
 
         const vertex_input_state = vk.PipelineVertexInputStateCreateInfo{};
@@ -435,7 +467,7 @@ pub const HelloTriangleApp = struct {
             .logic_op_enable = .false,
             .logic_op = .copy,
             .attachment_count = 1,
-            .p_attachments = @ptrCast(&color_blend_attachment),
+            .p_attachments = &.{color_blend_attachment},
             .blend_constants = [_]f32{ 0, 0, 0, 0 },
         };
 
@@ -466,15 +498,216 @@ pub const HelloTriangleApp = struct {
             .rendering = vk.PipelineRenderingCreateInfo{
                 .view_mask = 0,
                 .color_attachment_count = 1,
-                .p_color_attachment_formats = @ptrCast(&self.swapchain_surface_format.format),
+                .p_color_attachment_formats = &.{self.swapchain_surface_format.format},
                 .depth_attachment_format = .undefined,
                 .stencil_attachment_format = .undefined,
             },
         };
         chain_structures(&pipeline_create_chain);
 
-        _ = try self.device.createGraphicsPipelines(.null_handle, @ptrCast(&pipeline_create_chain.graphics_pipeline), null, @ptrCast(&self.graphics_pipeline));
+        _ = try self.device.createGraphicsPipelines(.null_handle, &.{pipeline_create_chain.graphics_pipeline}, null, @ptrCast(&self.graphics_pipeline));
         errdefer self.device.destroyPipeline(self.graphics_pipeline, null);
+    }
+
+    fn createCommandPool(self: *Self) !void {
+        const pool_info = vk.CommandPoolCreateInfo{
+            .flags = .{ .reset_command_buffer_bit = true },
+            .queue_family_index = self.graphics_queue_index,
+        };
+
+        self.command_pool = try self.device.createCommandPool(&pool_info, null);
+    }
+
+    fn createCommandBuffers(self: *Self) !void {
+        const alloc_info = vk.CommandBufferAllocateInfo{
+            .command_pool = self.command_pool,
+            .level = .primary,
+            .command_buffer_count = max_frames_in_flight,
+        };
+
+        try self.device.allocateCommandBuffers(&alloc_info, @ptrCast(&self.command_buffers));
+    }
+
+    fn createSyncObjects(self: *Self) !void {
+        self.present_complete_semas = [1]vk.Semaphore{.null_handle} ** max_frames_in_flight;
+        errdefer for (&self.present_complete_semas) |*sema| {
+            if (sema.* != .null_handle) {
+                self.device.destroySemaphore(sema.*, null);
+                sema.* = .null_handle;
+            }
+        };
+        self.render_finished_semas = try .initCapacity(self.allocator, self.swapchain_images.len);
+        errdefer for (self.render_finished_semas.items) |*sema| {
+            if (sema.* != .null_handle) {
+                self.device.destroySemaphore(sema.*, null);
+                sema.* = .null_handle;
+            }
+        };
+        self.draw_fences = [1]vk.Fence{.null_handle} ** max_frames_in_flight;
+        errdefer for (&self.draw_fences) |*fence| {
+            if (fence.* != .null_handle) {
+                self.device.destroyFence(fence.*, null);
+                fence.* = .null_handle;
+            }
+        };
+
+        for (0..self.swapchain_images.len) |_| {
+            self.render_finished_semas.appendAssumeCapacity(try self.device.createSemaphore(&.{}, null));
+        }
+
+        inline for (0..max_frames_in_flight) |i| {
+            self.present_complete_semas[i] = try self.device.createSemaphore(&.{}, null);
+            self.draw_fences[i] = try self.device.createFence(&.{ .flags = .{ .signaled_bit = true } }, null);
+        }
+    }
+
+    fn recordCommandBuffer(self: *const Self, image_index: u32) !void {
+        try self.device.beginCommandBuffer(self.command_buffers[self.frame_index], &.{});
+
+        self.transitionImageLayout(
+            image_index,
+            .undefined,
+            .color_attachment_optimal,
+            .{},
+            .{ .color_attachment_write_bit = true },
+            .{ .color_attachment_output_bit = true },
+            .{ .color_attachment_output_bit = true },
+        );
+
+        const clear_color = vk.ClearColorValue{ .float_32 = .{ 0, 0, 0, 1 } };
+        const attachment_info = vk.RenderingAttachmentInfo{
+            .image_view = self.swapchain_image_views[image_index],
+            .image_layout = .color_attachment_optimal,
+            .load_op = .clear,
+            .store_op = .store,
+            .clear_value = .{ .color = clear_color },
+            .resolve_mode = .{},
+            .resolve_image_layout = .undefined,
+        };
+
+        const rendering_info = vk.RenderingInfo{
+            .render_area = .{ .offset = .{ .x = 0, .y = 0 }, .extent = self.swapchain_extent },
+            .layer_count = 1,
+            .color_attachment_count = 1,
+            .p_color_attachments = &.{attachment_info},
+            .view_mask = 0,
+        };
+
+        {
+            self.device.cmdBeginRendering(self.command_buffers[self.frame_index], &rendering_info);
+            defer self.device.cmdEndRendering(self.command_buffers[self.frame_index]);
+
+            self.device.cmdBindPipeline(self.command_buffers[self.frame_index], .graphics, self.graphics_pipeline);
+
+            self.device.cmdSetViewport(self.command_buffers[self.frame_index], 0, &.{.{
+                .x = 0,
+                .y = 0,
+                .width = @floatFromInt(self.swapchain_extent.width),
+                .height = @floatFromInt(self.swapchain_extent.height),
+                .min_depth = 0,
+                .max_depth = 1,
+            }});
+            self.device.cmdSetScissor(self.command_buffers[self.frame_index], 0, &.{.{
+                .offset = .{ .x = 0, .y = 0 },
+                .extent = self.swapchain_extent,
+            }});
+
+            self.device.cmdDraw(self.command_buffers[self.frame_index], 3, 1, 0, 0);
+        }
+
+        self.transitionImageLayout(
+            image_index,
+            .color_attachment_optimal,
+            .present_src_khr,
+            .{ .color_attachment_write_bit = true },
+            .{},
+            .{ .color_attachment_output_bit = true },
+            .{ .bottom_of_pipe_bit = true },
+        );
+
+        try self.device.endCommandBuffer(self.command_buffers[self.frame_index]);
+    }
+
+    fn transitionImageLayout(
+        self: *const Self,
+        image_index: u32,
+        old_layout: vk.ImageLayout,
+        new_layout: vk.ImageLayout,
+        src_access_mask: vk.AccessFlags2,
+        dst_access_mask: vk.AccessFlags2,
+        src_stage_mask: vk.PipelineStageFlags2,
+        dst_stage_mask: vk.PipelineStageFlags2,
+    ) void {
+        const barrier = vk.ImageMemoryBarrier2{
+            .src_stage_mask = src_stage_mask,
+            .src_access_mask = src_access_mask,
+            .dst_stage_mask = dst_stage_mask,
+            .dst_access_mask = dst_access_mask,
+            .old_layout = old_layout,
+            .new_layout = new_layout,
+            .src_queue_family_index = vk.QUEUE_FAMILY_IGNORED,
+            .dst_queue_family_index = vk.QUEUE_FAMILY_IGNORED,
+            .image = self.swapchain_images[image_index],
+            .subresource_range = .{
+                .aspect_mask = .{ .color_bit = true },
+                .base_mip_level = 0,
+                .level_count = 1,
+                .base_array_layer = 0,
+                .layer_count = 1,
+            },
+        };
+
+        const dependency_info = vk.DependencyInfo{
+            .image_memory_barrier_count = 1,
+            .p_image_memory_barriers = &.{barrier},
+        };
+
+        self.device.cmdPipelineBarrier2(self.command_buffers[self.frame_index], &dependency_info);
+    }
+
+    fn drawFrame(self: *Self) !void {
+        defer self.frame_index = (self.frame_index + 1) % max_frames_in_flight;
+
+        const fence_result = try self.device.waitForFences(&.{self.draw_fences[self.frame_index]}, .true, std.math.maxInt(u64));
+        if (fence_result != .success) {
+            std.log.err("Failed waiting on draw fence", .{});
+            return error.FenceError;
+        }
+        try self.device.resetFences(&.{self.draw_fences[self.frame_index]});
+
+        const aquire_result = try self.device.acquireNextImageKHR(self.swapchain, std.math.maxInt(u64), self.present_complete_semas[self.frame_index], .null_handle);
+        if (aquire_result.result != .success) {
+            std.log.err("Failed to aquire the next swapchain image", .{});
+            return error.SwapchainError;
+        }
+
+        try self.recordCommandBuffer(aquire_result.image_index);
+
+        const wait_destination_stage_mask = vk.PipelineStageFlags{ .color_attachment_output_bit = true };
+
+        const submit_info = vk.SubmitInfo{
+            .wait_semaphore_count = 1,
+            .p_wait_semaphores = &.{self.present_complete_semas[self.frame_index]},
+            .p_wait_dst_stage_mask = &.{wait_destination_stage_mask},
+            .command_buffer_count = 1,
+            .p_command_buffers = &.{self.command_buffers[self.frame_index]},
+            .signal_semaphore_count = 1,
+            .p_signal_semaphores = &.{self.render_finished_semas.items[aquire_result.image_index]},
+        };
+
+        try self.graphics_queue.submit(&.{submit_info}, self.draw_fences[self.frame_index]);
+
+        const present_info_khr = vk.PresentInfoKHR{
+            .wait_semaphore_count = 1,
+            .p_wait_semaphores = &.{self.render_finished_semas.items[aquire_result.image_index]},
+            .swapchain_count = 1,
+            .p_swapchains = &.{self.swapchain},
+            .p_image_indices = &.{aquire_result.image_index},
+        };
+        const result = try self.graphics_queue.presentKHR(&present_info_khr);
+        if (result == .suboptimal_khr) {
+            std.log.info("Suboptimal swapchain", .{});
+        }
     }
 
     fn createShaderModule(self: *const Self, code: []const u8) !vk.ShaderModule {
@@ -689,7 +922,7 @@ pub const HelloTriangleApp = struct {
             }
         }
 
-        const supports_required_features = feature_chain.vulkan_1_1.shader_draw_parameters == .true and feature_chain.vulkan_1_3.dynamic_rendering == .true and feature_chain.extended_dynamic_state.extended_dynamic_state == .true;
+        const supports_required_features = feature_chain.vulkan_1_1.shader_draw_parameters == .true and feature_chain.vulkan_1_3.dynamic_rendering == .true and feature_chain.vulkan_1_3.synchronization_2 == .true and feature_chain.extended_dynamic_state.extended_dynamic_state == .true;
         if (!supports_required_features) {
             std.log.debug("Device doesn't support the required features", .{});
             std.log.debug("Found features: {}", .{feature_chain});
@@ -702,13 +935,29 @@ pub const HelloTriangleApp = struct {
         return false;
     }
 
-    fn deinitWindow(self: Self) void {
+    fn deinitWindow(self: *const Self) void {
         self.window.destroy();
 
         glfw.terminate();
     }
 
-    fn deinitVulkan(self: Self) void {
+    fn deinitVulkan(self: *Self) void {
+        self.graphics_queue.waitIdle() catch {};
+        self.device.deviceWaitIdle() catch {};
+
+        for (self.render_finished_semas.items) |sema| {
+            self.device.destroySemaphore(sema, null);
+        }
+        self.render_finished_semas.clearAndFree(self.allocator);
+
+        inline for (0..max_frames_in_flight) |i| {
+            self.device.destroySemaphore(self.present_complete_semas[i], null);
+            self.device.destroyFence(self.draw_fences[i], null);
+        }
+
+        self.device.freeCommandBuffers(self.command_pool, @ptrCast(&self.command_buffers));
+        self.device.destroyCommandPool(self.command_pool, null);
+
         self.device.destroyPipeline(self.graphics_pipeline, null);
         self.device.destroyPipelineLayout(self.pipeline_layout, null);
 
