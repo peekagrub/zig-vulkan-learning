@@ -21,37 +21,37 @@ pub const HelloTriangleApp = struct {
 
     allocator: Allocator,
 
-    window: *glfw.Window,
+    window: *glfw.Window = undefined,
 
-    vkb: vk.BaseWrapper,
-    instance: vk.InstanceProxy,
-    debug_messenger: if (use_validation) vk.DebugUtilsMessengerEXT else void,
-    surface: vk.SurfaceKHR,
+    vkb: vk.BaseWrapper = undefined,
+    instance: vk.InstanceProxy = undefined,
+    debug_messenger: if (use_validation) vk.DebugUtilsMessengerEXT else void = undefined,
+    surface: vk.SurfaceKHR = .null_handle,
 
-    physical_device: vk.PhysicalDevice,
-    device: vk.DeviceProxy,
+    physical_device: vk.PhysicalDevice = .null_handle,
+    device: vk.DeviceProxy = undefined,
 
-    graphics_queue_index: u32,
-    graphics_queue: vk.QueueProxy,
+    graphics_queue_index: u32 = std.math.maxInt(u32),
+    graphics_queue: vk.QueueProxy = undefined,
 
-    swapchain: vk.SwapchainKHR,
-    swapchain_images: []vk.Image,
-    swapchain_surface_format: vk.SurfaceFormatKHR,
-    swapchain_extent: vk.Extent2D,
-    swapchain_image_views: []vk.ImageView,
+    swapchain: vk.SwapchainKHR = .null_handle,
+    swapchain_images: []vk.Image = &.{},
+    swapchain_surface_format: vk.SurfaceFormatKHR = .{ .format = undefined, .color_space = .srgb_nonlinear_khr },
+    swapchain_extent: vk.Extent2D = .{ .width = 0, .height = 0 },
+    swapchain_image_views: []vk.ImageView = &.{},
 
-    pipeline_layout: vk.PipelineLayout,
-    graphics_pipeline: vk.Pipeline,
-    command_pool: vk.CommandPool,
-    command_buffers: [max_frames_in_flight]vk.CommandBuffer,
+    pipeline_layout: vk.PipelineLayout = .null_handle,
+    graphics_pipeline: vk.Pipeline = .null_handle,
+    command_pool: vk.CommandPool = .null_handle,
+    command_buffers: [max_frames_in_flight]vk.CommandBuffer = [1]vk.CommandBuffer{.null_handle} ** max_frames_in_flight,
 
-    present_complete_semas: [max_frames_in_flight]vk.Semaphore,
-    render_finished_semas: std.ArrayListUnmanaged(vk.Semaphore),
-    draw_fences: [max_frames_in_flight]vk.Fence,
+    present_complete_semas: [max_frames_in_flight]vk.Semaphore = [1]vk.Semaphore{.null_handle} ** max_frames_in_flight,
+    render_finished_semas: []vk.Semaphore = &.{},
+    draw_fences: [max_frames_in_flight]vk.Fence = [1]vk.Fence{.null_handle} ** max_frames_in_flight,
     frame_index: usize = 0,
 
     pub fn init(width: u16, height: u16, name: [:0]const u8, allocator: Allocator, io: Io) !Self {
-        var self: Self = undefined;
+        var self: Self = .{ .allocator = allocator };
         self.allocator = allocator;
 
         try self.initWindow(width, height, name);
@@ -65,8 +65,6 @@ pub const HelloTriangleApp = struct {
 
     pub fn run(self: *Self) !void {
         std.log.info("Running app", .{});
-
-        self.frame_index = 0;
 
         while (!self.window.shouldClose()) {
             glfw.pollEvents();
@@ -100,6 +98,8 @@ pub const HelloTriangleApp = struct {
             try vk_loader.init();
             errdefer vk_loader.deinit();
         }
+
+        self.swapchain = .null_handle;
 
         try self.createInstance();
         errdefer {
@@ -149,9 +149,15 @@ pub const HelloTriangleApp = struct {
 
         try self.createSyncObjects();
         errdefer {
-            errdefer self.device.destroySemaphore(self.present_complete_semas, null);
-            errdefer self.device.destroySemaphore(self.render_finished_semas, null);
-            errdefer self.device.destroyFence(self.draw_fences, null);
+            for (self.render_finished_semas) |sema| {
+                self.device.destroySemaphore(sema, null);
+            }
+            self.allocator.free(self.render_finished_semas);
+
+            inline for (0..max_frames_in_flight) |i| {
+                self.device.destroySemaphore(self.present_complete_semas[i], null);
+                self.device.destroyFence(self.draw_fences[i], null);
+            }
         }
     }
 
@@ -339,6 +345,7 @@ pub const HelloTriangleApp = struct {
             .composite_alpha = .{ .opaque_bit_khr = true },
             .present_mode = present_mode,
             .clipped = .true,
+            .old_swapchain = self.swapchain,
         };
 
         self.swapchain = try self.device.createSwapchainKHR(&swapchain_create_info, null);
@@ -529,21 +536,23 @@ pub const HelloTriangleApp = struct {
     }
 
     fn createSyncObjects(self: *Self) !void {
-        self.present_complete_semas = [1]vk.Semaphore{.null_handle} ** max_frames_in_flight;
         errdefer for (&self.present_complete_semas) |*sema| {
             if (sema.* != .null_handle) {
                 self.device.destroySemaphore(sema.*, null);
                 sema.* = .null_handle;
             }
         };
-        self.render_finished_semas = try .initCapacity(self.allocator, self.swapchain_images.len);
-        errdefer for (self.render_finished_semas.items) |*sema| {
-            if (sema.* != .null_handle) {
-                self.device.destroySemaphore(sema.*, null);
-                sema.* = .null_handle;
+        self.render_finished_semas = try self.allocator.alloc(vk.Semaphore, self.swapchain_images.len);
+        @memset(self.render_finished_semas, .null_handle);
+        errdefer {
+            for (self.render_finished_semas) |*sema| {
+                if (sema.* != .null_handle) {
+                    self.device.destroySemaphore(sema.*, null);
+                    sema.* = .null_handle;
+                }
             }
-        };
-        self.draw_fences = [1]vk.Fence{.null_handle} ** max_frames_in_flight;
+            self.allocator.free(self.render_finished_semas);
+        }
         errdefer for (&self.draw_fences) |*fence| {
             if (fence.* != .null_handle) {
                 self.device.destroyFence(fence.*, null);
@@ -551,8 +560,8 @@ pub const HelloTriangleApp = struct {
             }
         };
 
-        for (0..self.swapchain_images.len) |_| {
-            self.render_finished_semas.appendAssumeCapacity(try self.device.createSemaphore(&.{}, null));
+        for (self.render_finished_semas) |*sema| {
+            sema.* = try self.device.createSemaphore(&.{}, null);
         }
 
         inline for (0..max_frames_in_flight) |i| {
@@ -692,14 +701,14 @@ pub const HelloTriangleApp = struct {
             .command_buffer_count = 1,
             .p_command_buffers = &.{self.command_buffers[self.frame_index]},
             .signal_semaphore_count = 1,
-            .p_signal_semaphores = &.{self.render_finished_semas.items[aquire_result.image_index]},
+            .p_signal_semaphores = &.{self.render_finished_semas[aquire_result.image_index]},
         };
 
         try self.graphics_queue.submit(&.{submit_info}, self.draw_fences[self.frame_index]);
 
         const present_info_khr = vk.PresentInfoKHR{
             .wait_semaphore_count = 1,
-            .p_wait_semaphores = &.{self.render_finished_semas.items[aquire_result.image_index]},
+            .p_wait_semaphores = &.{self.render_finished_semas[aquire_result.image_index]},
             .swapchain_count = 1,
             .p_swapchains = &.{self.swapchain},
             .p_image_indices = &.{aquire_result.image_index},
@@ -964,10 +973,10 @@ pub const HelloTriangleApp = struct {
         self.graphics_queue.waitIdle() catch {};
         self.device.deviceWaitIdle() catch {};
 
-        for (self.render_finished_semas.items) |sema| {
+        for (self.render_finished_semas) |sema| {
             self.device.destroySemaphore(sema, null);
         }
-        self.render_finished_semas.clearAndFree(self.allocator);
+        self.allocator.free(self.render_finished_semas);
 
         inline for (0..max_frames_in_flight) |i| {
             self.device.destroySemaphore(self.present_complete_semas[i], null);
