@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 
 const vk = @import("vulkan");
+const glm = @import("glm").as(f32);
 const glfw = @import("glfw");
 
 const util = @import("util.zig");
@@ -15,6 +16,122 @@ const chain_structures = util.chain_structures;
 const use_validation: bool = builtin.mode == .Debug;
 const use_custom_proc: bool = builtin.os.tag == .linux;
 const max_frames_in_flight: comptime_int = 2;
+
+const Vertex = struct {
+    const binding_description = vk.VertexInputBindingDescription{
+        .binding = 0,
+        .stride = @sizeOf(@This()),
+        .input_rate = .vertex,
+    };
+
+    const attribute_description = [_]vk.VertexInputAttributeDescription{
+        .{
+            .binding = 0,
+            .location = 0,
+            .format = .r32g32_sfloat,
+            .offset = @offsetOf(@This(), "pos"),
+        },
+        .{
+            .binding = 0,
+            .location = 1,
+            .format = .r32g32b32_sfloat,
+            .offset = @offsetOf(@This(), "color"),
+        },
+    };
+
+    pos: @Vector(2, f32),
+    color: @Vector(3, f32),
+};
+
+const vertices = [_]Vertex{
+    .{ .pos = .{ -0.5, -0.5 }, .color = .{ 1, 0, 0 } },
+    .{ .pos = .{ 0.5, -0.5 }, .color = .{ 0, 1, 0 } },
+    .{ .pos = .{ 0.5, 0.5 }, .color = .{ 0, 0, 1 } },
+    .{ .pos = .{ -0.5, 0.5 }, .color = .{ 1, 1, 1 } },
+};
+
+const indices = [_]u16{ 0, 1, 2, 2, 3, 0 };
+
+const Buffer = struct {
+    size: u64 = 0,
+    handle: vk.Buffer = .null_handle,
+    memory: vk.DeviceMemory = .null_handle,
+    data: ?*anyopaque = null,
+    mapped_size: u64 = 0,
+
+    fn init(
+        size: u64,
+        usage: vk.BufferUsageFlags,
+        properties: vk.MemoryPropertyFlags,
+        app: *const HelloTriangleApp,
+    ) !@This() {
+        const buffer = try app.device.createBuffer(&vk.BufferCreateInfo{
+            .size = size,
+            .usage = usage,
+            .queue_family_index_count = 1,
+            .p_queue_family_indices = &.{app.graphics_queue_index},
+            .sharing_mode = .exclusive,
+        }, null);
+        errdefer app.device.destroyBuffer(buffer, null);
+
+        const mem_requirments = app.device.getBufferMemoryRequirements(buffer);
+
+        const memory = try app.allocate(mem_requirments, properties);
+
+        try app.device.bindBufferMemory(buffer, memory, 0);
+
+        return .{ .size = size, .handle = buffer, .memory = memory };
+    }
+
+    fn deinit(self: *Buffer, app: *const HelloTriangleApp) void {
+        self.unmap(app);
+
+        app.device.destroyBuffer(self.handle, null);
+        app.device.freeMemory(self.memory, null);
+    }
+
+    fn fill(self: *Buffer, SourceType: type, source: []const SourceType) !void {
+        if (self.data) |data| {
+            if (self.mapped_size < @sizeOf(SourceType) * source.len) {
+                return error.InsufficientMappedMemory;
+            }
+
+            const dest: [*]SourceType = @ptrCast(@alignCast(data));
+            @memcpy(dest, source);
+        } else {
+            return error.NoMappedMemory;
+        }
+    }
+
+    fn copy(self: *Buffer, DestType: type, dest: []DestType) !void {
+        if (self.data) |data| {
+            if (self.mapped_size > @sizeOf(DestType) * dest.len) {
+                return error.InsufficientMappedMemory;
+            }
+
+            const source: [*]DestType = @ptrCast(@alignCast(data));
+            std.mem.copyForwards(Vertex, dest, source[0..(@sizeOf(DestType) / self.mapped_size)]);
+        } else {
+            return error.NoMappedMemory;
+        }
+    }
+
+    fn map(self: *Buffer, offset: u64, size: u64, flags: vk.MemoryMapFlags, app: *const HelloTriangleApp) !void {
+        if (self.data != null) {
+            return error.IsStillMapped;
+        }
+        self.data = try app.device.mapMemory(self.memory, offset, size, flags);
+        self.mapped_size = size;
+    }
+
+    fn unmap(self: *Buffer, app: *const HelloTriangleApp) void {
+        if (self.data != null) {
+            app.device.unmapMemory(self.memory);
+            self.data = null;
+            self.mapped_size = 0;
+        }
+    }
+};
 
 pub const HelloTriangleApp = struct {
     const Self = @This();
@@ -42,6 +159,9 @@ pub const HelloTriangleApp = struct {
 
     pipeline_layout: vk.PipelineLayout = .null_handle,
     graphics_pipeline: vk.Pipeline = .null_handle,
+
+    draw_data: Buffer = .{},
+
     command_pool: vk.CommandPool = .null_handle,
     command_buffers: [max_frames_in_flight]vk.CommandBuffer = [1]vk.CommandBuffer{.null_handle} ** max_frames_in_flight,
 
@@ -154,6 +274,11 @@ pub const HelloTriangleApp = struct {
 
         try self.createCommandPool();
         errdefer self.device.destroyCommandPool(self.command_pool, null);
+
+        try self.createDataBuffers();
+        errdefer {
+            self.draw_data.deinit(self);
+        }
 
         try self.createCommandBuffers();
         errdefer self.device.freeCommandBuffers(self.command_pool, @ptrCast(&self.command_buffers));
@@ -437,7 +562,12 @@ pub const HelloTriangleApp = struct {
             .p_dynamic_states = (&dynamic_states).ptr,
         };
 
-        const vertex_input_state = vk.PipelineVertexInputStateCreateInfo{};
+        const vertex_input_state = vk.PipelineVertexInputStateCreateInfo{
+            .vertex_binding_description_count = 1,
+            .p_vertex_binding_descriptions = &.{Vertex.binding_description},
+            .vertex_attribute_description_count = @intCast(Vertex.attribute_description.len),
+            .p_vertex_attribute_descriptions = (&Vertex.attribute_description).ptr,
+        };
 
         const input_assembly_state = vk.PipelineInputAssemblyStateCreateInfo{
             .topology = .triangle_list,
@@ -536,6 +666,90 @@ pub const HelloTriangleApp = struct {
         self.command_pool = try self.device.createCommandPool(&pool_info, null);
     }
 
+    fn createDataBuffers(self: *Self) !void {
+        const vertices_size: u64 = @sizeOf(@TypeOf(vertices));
+        const indices_size: u64 = @sizeOf(@TypeOf(indices));
+        const buffer_size = vertices_size + indices_size;
+
+        var staging_buffer = try Buffer.init(buffer_size, .{ .transfer_src_bit = true }, .{ .host_visible_bit = true, .host_coherent_bit = true }, self);
+        defer staging_buffer.deinit(self);
+
+        {
+            try staging_buffer.map(0, vertices_size, .{}, self);
+            defer staging_buffer.unmap(self);
+
+            try staging_buffer.fill(Vertex, &vertices);
+        }
+
+        {
+            try staging_buffer.map(vertices_size, indices_size, .{}, self);
+            defer staging_buffer.unmap(self);
+
+            try staging_buffer.fill(u16, &indices);
+        }
+
+        self.draw_data = try Buffer.init(buffer_size, .{ .vertex_buffer_bit = true, .index_buffer_bit = true, .transfer_dst_bit = true }, .{ .device_local_bit = true }, self);
+
+        const fence, const copy_command_buffer = try self.copyBuffer(staging_buffer, self.draw_data);
+        defer {
+            self.device.freeCommandBuffers(self.command_pool, &.{copy_command_buffer});
+            self.device.destroyFence(fence, null);
+        }
+
+        _ = try self.device.waitForFences(&.{fence}, .true, std.math.maxInt(u64));
+    }
+
+    fn copyBuffer(self: *const Self, src: Buffer, dest: Buffer) !struct { vk.Fence, vk.CommandBuffer } {
+        if (src.size != dest.size) {
+            return error.MismatchedBufferSize;
+        }
+
+        const submit_fence = try self.device.createFence(&vk.FenceCreateInfo{
+            .flags = .{ .signaled_bit = false },
+        }, null);
+
+        const alloc_info = vk.CommandBufferAllocateInfo{
+            .command_pool = self.command_pool,
+            .level = .primary,
+            .command_buffer_count = 1,
+        };
+
+        var copy_command_buffer: vk.CommandBuffer = undefined;
+        try self.device.allocateCommandBuffers(&alloc_info, @ptrCast(&copy_command_buffer));
+
+        try self.device.beginCommandBuffer(copy_command_buffer, &.{ .flags = .{ .one_time_submit_bit = true } });
+
+        self.device.cmdCopyBuffer(copy_command_buffer, src.handle, dest.handle, &.{.{ .src_offset = 0, .dst_offset = 0, .size = src.size }});
+
+        try self.device.endCommandBuffer(copy_command_buffer);
+
+        try self.graphics_queue.submit(&.{vk.SubmitInfo{
+            .command_buffer_count = 1,
+            .p_command_buffers = &.{copy_command_buffer},
+        }}, submit_fence);
+
+        return .{ submit_fence, copy_command_buffer };
+    }
+
+    fn allocate(self: *const Self, requirements: vk.MemoryRequirements, properties: vk.MemoryPropertyFlags) !vk.DeviceMemory {
+        return try self.device.allocateMemory(&vk.MemoryAllocateInfo{
+            .allocation_size = requirements.size,
+            .memory_type_index = try self.findMemoryType(requirements.memory_type_bits, properties),
+        }, null);
+    }
+
+    fn findMemoryType(self: *const Self, type_filter: u32, properties: vk.MemoryPropertyFlags) !u32 {
+        const mem_properties = self.instance.getPhysicalDeviceMemoryProperties(self.physical_device);
+
+        for (mem_properties.memory_types[0..mem_properties.memory_type_count], 0..mem_properties.memory_type_count) |mem_type, i| {
+            if (type_filter & @as(u32, 1) << @truncate(i) != 0 and mem_type.property_flags.contains(properties)) {
+                return @truncate(i);
+            }
+        }
+
+        return error.NoSuitableMemoryType;
+    }
+
     fn createCommandBuffers(self: *Self) !void {
         const alloc_info = vk.CommandBufferAllocateInfo{
             .command_pool = self.command_pool,
@@ -582,7 +796,9 @@ pub const HelloTriangleApp = struct {
     }
 
     fn recordCommandBuffer(self: *const Self, image_index: u32) !void {
-        try self.device.beginCommandBuffer(self.command_buffers[self.frame_index], &.{});
+        const command_buffer = self.command_buffers[self.frame_index];
+
+        try self.device.beginCommandBuffer(command_buffer, &.{});
 
         self.transitionImageLayout(
             image_index,
@@ -614,12 +830,15 @@ pub const HelloTriangleApp = struct {
         };
 
         {
-            self.device.cmdBeginRendering(self.command_buffers[self.frame_index], &rendering_info);
-            defer self.device.cmdEndRendering(self.command_buffers[self.frame_index]);
+            self.device.cmdBeginRendering(command_buffer, &rendering_info);
+            defer self.device.cmdEndRendering(command_buffer);
 
-            self.device.cmdBindPipeline(self.command_buffers[self.frame_index], .graphics, self.graphics_pipeline);
+            self.device.cmdBindPipeline(command_buffer, .graphics, self.graphics_pipeline);
 
-            self.device.cmdSetViewport(self.command_buffers[self.frame_index], 0, &.{.{
+            self.device.cmdBindVertexBuffers(command_buffer, 0, &.{self.draw_data.handle}, &.{0});
+            self.device.cmdBindIndexBuffer(command_buffer, self.draw_data.handle, @sizeOf(@TypeOf(vertices)), .uint16);
+
+            self.device.cmdSetViewport(command_buffer, 0, &.{.{
                 .x = 0,
                 .y = 0,
                 .width = @floatFromInt(self.swapchain_extent.width),
@@ -627,12 +846,12 @@ pub const HelloTriangleApp = struct {
                 .min_depth = 0,
                 .max_depth = 1,
             }});
-            self.device.cmdSetScissor(self.command_buffers[self.frame_index], 0, &.{.{
+            self.device.cmdSetScissor(command_buffer, 0, &.{.{
                 .offset = .{ .x = 0, .y = 0 },
                 .extent = self.swapchain_extent,
             }});
 
-            self.device.cmdDraw(self.command_buffers[self.frame_index], 3, 1, 0, 0);
+            self.device.cmdDrawIndexed(command_buffer, @intCast(indices.len), 1, 0, 0, 0);
         }
 
         self.transitionImageLayout(
@@ -645,7 +864,7 @@ pub const HelloTriangleApp = struct {
             .{ .bottom_of_pipe_bit = true },
         );
 
-        try self.device.endCommandBuffer(self.command_buffers[self.frame_index]);
+        try self.device.endCommandBuffer(command_buffer);
     }
 
     fn transitionImageLayout(
@@ -989,7 +1208,7 @@ pub const HelloTriangleApp = struct {
         self.device.destroySwapchainKHR(self.swapchain, null);
     }
 
-    fn deinitVulkan(self: *const Self) void {
+    fn deinitVulkan(self: *Self) void {
         self.graphics_queue.waitIdle() catch {};
         self.device.deviceWaitIdle() catch {};
 
@@ -1004,6 +1223,9 @@ pub const HelloTriangleApp = struct {
         }
 
         self.device.freeCommandBuffers(self.command_pool, @ptrCast(&self.command_buffers));
+
+        self.draw_data.deinit(self);
+
         self.device.destroyCommandPool(self.command_pool, null);
 
         self.device.destroyPipeline(self.graphics_pipeline, null);
