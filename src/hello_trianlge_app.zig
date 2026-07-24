@@ -3,7 +3,7 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 
 const vk = @import("vulkan");
-const glm = @import("glm").as(f32);
+const glm = @import("glm").as(f32, .Vulkan);
 const glfw = @import("glfw");
 
 const util = @import("util.zig");
@@ -41,6 +41,12 @@ const Vertex = struct {
 
     pos: @Vector(2, f32),
     color: @Vector(3, f32),
+};
+
+const UniformBufferObject = extern struct {
+    model: glm.Mat4 align(16),
+    view: glm.Mat4 align(16),
+    proj: glm.Mat4 align(16),
 };
 
 const vertices = [_]Vertex{
@@ -137,8 +143,11 @@ pub const HelloTriangleApp = struct {
     const Self = @This();
 
     allocator: Allocator,
+    io: Io,
 
     window: *glfw.Window = undefined,
+
+    start_time: Io.Timestamp = .zero,
 
     vkb: vk.BaseWrapper = undefined,
     instance: vk.InstanceProxy = undefined,
@@ -157,10 +166,16 @@ pub const HelloTriangleApp = struct {
     swapchain_extent: vk.Extent2D = .{ .width = 0, .height = 0 },
     swapchain_image_views: []vk.ImageView = &.{},
 
+    descriptor_set_layout: vk.DescriptorSetLayout = .null_handle,
     pipeline_layout: vk.PipelineLayout = .null_handle,
     graphics_pipeline: vk.Pipeline = .null_handle,
 
     draw_data: Buffer = .{},
+
+    uniform_buffers: [max_frames_in_flight]Buffer = [1]Buffer{.{}} ** max_frames_in_flight,
+
+    descriptor_pool: vk.DescriptorPool = .null_handle,
+    descriptor_sets: [max_frames_in_flight]vk.DescriptorSet = [1]vk.DescriptorSet{.null_handle} ** max_frames_in_flight,
 
     command_pool: vk.CommandPool = .null_handle,
     command_buffers: [max_frames_in_flight]vk.CommandBuffer = [1]vk.CommandBuffer{.null_handle} ** max_frames_in_flight,
@@ -173,13 +188,12 @@ pub const HelloTriangleApp = struct {
     framebuffer_resized: bool = false,
 
     pub fn init(width: u16, height: u16, name: [:0]const u8, allocator: Allocator, io: Io) !Self {
-        var self: Self = .{ .allocator = allocator };
-        self.allocator = allocator;
+        var self: Self = .{ .allocator = allocator, .io = io };
 
         try self.initWindow(width, height, name);
         errdefer self.deinitWindow();
 
-        try self.initVulkan(io);
+        try self.initVulkan();
         errdefer self.deinitVulkan();
 
         return self;
@@ -189,6 +203,8 @@ pub const HelloTriangleApp = struct {
         std.log.info("Running app", .{});
 
         self.window.setUserPointer(self);
+
+        self.start_time = .now(self.io, .cpu_process);
 
         while (!self.window.shouldClose()) {
             glfw.pollEvents();
@@ -224,7 +240,7 @@ pub const HelloTriangleApp = struct {
         self.framebuffer_resized = true;
     }
 
-    fn initVulkan(self: *Self, io: Io) !void {
+    fn initVulkan(self: *Self) !void {
         if (use_custom_proc) {
             try vk_loader.init();
             errdefer vk_loader.deinit();
@@ -266,7 +282,10 @@ pub const HelloTriangleApp = struct {
             self.allocator.free(self.swapchain_image_views);
         }
 
-        try self.createGraphicsPipeline(io);
+        try self.createDescriptorSetLayout();
+        errdefer self.device.destroyDescriptorSetLayout(self.descriptor_set_layout, null);
+
+        try self.createGraphicsPipeline();
         errdefer {
             self.device.destroyPipeline(self.graphics_pipeline, null);
             self.device.destroyPipelineLayout(self.pipeline_layout, null);
@@ -278,7 +297,15 @@ pub const HelloTriangleApp = struct {
         try self.createDataBuffers();
         errdefer {
             self.draw_data.deinit(self);
+            for (&self.uniform_buffers) |*ubo| {
+                ubo.deinit(self);
+            }
         }
+
+        try self.createDescriptorPool();
+        errdefer self.device.destroyDescriptorPool(self.descriptor_pool, null);
+
+        try self.createDescriptorSets();
 
         try self.createCommandBuffers();
         errdefer self.device.freeCommandBuffers(self.command_pool, @ptrCast(&self.command_buffers));
@@ -325,7 +352,7 @@ pub const HelloTriangleApp = struct {
                 .validation_bit_ext = true,
                 .performance_bit_ext = true,
             },
-            .pfn_user_callback = &debug_utils_messenger_callback,
+            .pfn_user_callback = &debugUtilsMessengerCallback,
             .p_user_data = null,
         };
 
@@ -531,13 +558,27 @@ pub const HelloTriangleApp = struct {
         }
     }
 
-    fn createGraphicsPipeline(self: *Self, io: Io) !void {
+    fn createDescriptorSetLayout(self: *Self) !void {
+        const ubo_layout_binding = vk.DescriptorSetLayoutBinding{
+            .binding = 0,
+            .descriptor_type = .uniform_buffer,
+            .descriptor_count = 1,
+            .stage_flags = .{ .vertex_bit = true },
+        };
+
+        self.descriptor_set_layout = try self.device.createDescriptorSetLayout(&.{
+            .binding_count = 1,
+            .p_bindings = &.{ubo_layout_binding},
+        }, null);
+    }
+
+    fn createGraphicsPipeline(self: *Self) !void {
         const shader_path = if (build_options.zig_shader)
             "shaders/zig.spv"
         else
             "shaders/slang.spv";
 
-        const shader = try Io.Dir.readFileAlloc(Io.Dir.cwd(), io, shader_path, self.allocator, .unlimited);
+        const shader = try Io.Dir.readFileAlloc(Io.Dir.cwd(), self.io, shader_path, self.allocator, .unlimited);
         defer self.allocator.free(shader);
 
         const shader_module = try self.createShaderModule(shader);
@@ -583,8 +624,8 @@ pub const HelloTriangleApp = struct {
             .depth_clamp_enable = .false,
             .rasterizer_discard_enable = .false,
             .polygon_mode = .fill,
-            .cull_mode = .{ .back_bit = true },
-            .front_face = .clockwise,
+            .cull_mode = .{ .back_bit = false },
+            .front_face = .counter_clockwise,
             .depth_bias_enable = .false,
             .depth_bias_constant_factor = 0,
             .depth_bias_clamp = 0,
@@ -620,7 +661,8 @@ pub const HelloTriangleApp = struct {
         };
 
         const pipeline_layout_info = vk.PipelineLayoutCreateInfo{
-            .set_layout_count = 0,
+            .set_layout_count = 1,
+            .p_set_layouts = &.{self.descriptor_set_layout},
             .push_constant_range_count = 0,
         };
 
@@ -696,7 +738,25 @@ pub const HelloTriangleApp = struct {
             self.device.destroyFence(fence, null);
         }
 
+        try self.createUniformBuffer();
+
         _ = try self.device.waitForFences(&.{fence}, .true, std.math.maxInt(u64));
+    }
+
+    fn createUniformBuffer(self: *Self) !void {
+        const size: u64 = @sizeOf(UniformBufferObject);
+        errdefer {
+            for (&self.uniform_buffers) |*ubo| {
+                if (ubo.handle != .null_handle) {
+                    ubo.deinit(self);
+                }
+            }
+        }
+
+        for (&self.uniform_buffers) |*ubo| {
+            ubo.* = try Buffer.init(size, .{ .uniform_buffer_bit = true }, .{ .host_visible_bit = true, .host_coherent_bit = true }, self);
+            try ubo.map(0, size, .{}, self);
+        }
     }
 
     fn copyBuffer(self: *const Self, src: Buffer, dest: Buffer) !struct { vk.Fence, vk.CommandBuffer } {
@@ -748,6 +808,52 @@ pub const HelloTriangleApp = struct {
         }
 
         return error.NoSuitableMemoryType;
+    }
+
+    fn createDescriptorPool(self: *Self) !void {
+        const pool_size = vk.DescriptorPoolSize{
+            .type = .uniform_buffer,
+            .descriptor_count = max_frames_in_flight,
+        };
+
+        const pool_info = vk.DescriptorPoolCreateInfo{
+            .flags = .{ .free_descriptor_set_bit = true },
+            .max_sets = max_frames_in_flight,
+            .pool_size_count = 1,
+            .p_pool_sizes = &.{pool_size},
+        };
+
+        self.descriptor_pool = try self.device.createDescriptorPool(&pool_info, null);
+    }
+
+    fn createDescriptorSets(self: *Self) !void {
+        const layouts = [1]vk.DescriptorSetLayout{self.descriptor_set_layout} ** max_frames_in_flight;
+        const alloc_info = vk.DescriptorSetAllocateInfo{
+            .descriptor_pool = self.descriptor_pool,
+            .descriptor_set_count = @intCast(layouts.len),
+            .p_set_layouts = &layouts,
+        };
+
+        try self.device.allocateDescriptorSets(&alloc_info, &self.descriptor_sets);
+
+        for (0..max_frames_in_flight) |i| {
+            const buffer_info = vk.DescriptorBufferInfo{
+                .buffer = self.uniform_buffers[i].handle,
+                .offset = 0,
+                .range = @sizeOf(UniformBufferObject),
+            };
+            const descriptor_write = vk.WriteDescriptorSet{
+                .dst_set = self.descriptor_sets[i],
+                .dst_binding = 0,
+                .dst_array_element = 0,
+                .descriptor_count = 1,
+                .descriptor_type = .uniform_buffer,
+                .p_buffer_info = &.{buffer_info},
+                .p_image_info = &.{},
+                .p_texel_buffer_view = &.{},
+            };
+            self.device.updateDescriptorSets(&.{descriptor_write}, null);
+        }
     }
 
     fn createCommandBuffers(self: *Self) !void {
@@ -838,6 +944,8 @@ pub const HelloTriangleApp = struct {
             self.device.cmdBindVertexBuffers(command_buffer, 0, &.{self.draw_data.handle}, &.{0});
             self.device.cmdBindIndexBuffer(command_buffer, self.draw_data.handle, @sizeOf(@TypeOf(vertices)), .uint16);
 
+            self.device.cmdBindDescriptorSets(command_buffer, .graphics, self.pipeline_layout, 0, &.{self.descriptor_sets[self.frame_index]}, null);
+
             self.device.cmdSetViewport(command_buffer, 0, &.{.{
                 .x = 0,
                 .y = 0,
@@ -922,6 +1030,8 @@ pub const HelloTriangleApp = struct {
 
         try self.recordCommandBuffer(aquire_result.image_index);
 
+        try self.updateUniformBuffer(self.frame_index);
+
         const wait_destination_stage_mask = vk.PipelineStageFlags{ .color_attachment_output_bit = true };
 
         const submit_info = vk.SubmitInfo{
@@ -955,6 +1065,26 @@ pub const HelloTriangleApp = struct {
         if (result == .suboptimal_khr or self.framebuffer_resized) {
             try self.recreateSwapchain();
         }
+    }
+
+    fn updateUniformBuffer(self: *Self, current_image: usize) !void {
+        const time = self.start_time.untilNow(self.io, .cpu_process);
+        const time_seconds: f32 = @as(f32, @floatFromInt(time.toNanoseconds())) / std.time.ns_per_s;
+
+        const width: f32, const height: f32 = blk: {
+            break :blk .{
+                @floatFromInt(self.swapchain_extent.width),
+                @floatFromInt(self.swapchain_extent.height),
+            };
+        };
+
+        const ubo = UniformBufferObject{
+            .model = glm.Mat4.createAngleAxis(glm.Vec3.unitZ, std.math.degreesToRadians(90.0) * time_seconds),
+            .view = glm.Mat4.createLookAt(glm.Vec3.all(2), glm.Vec3.zero, glm.Vec3.unitZ),
+            .proj = glm.Mat4.createPerspective(std.math.degreesToRadians(45), width / height, 0.1, 10),
+        };
+
+        try self.uniform_buffers[current_image].fill(UniformBufferObject, &.{ubo});
     }
 
     fn recreateSwapchain(self: *Self) !void {
@@ -1224,12 +1354,19 @@ pub const HelloTriangleApp = struct {
 
         self.device.freeCommandBuffers(self.command_pool, @ptrCast(&self.command_buffers));
 
+        self.device.destroyDescriptorPool(self.descriptor_pool, null);
+
         self.draw_data.deinit(self);
+        for (&self.uniform_buffers) |*ubo| {
+            ubo.deinit(self);
+        }
 
         self.device.destroyCommandPool(self.command_pool, null);
 
         self.device.destroyPipeline(self.graphics_pipeline, null);
         self.device.destroyPipelineLayout(self.pipeline_layout, null);
+
+        self.device.destroyDescriptorSetLayout(self.descriptor_set_layout, null);
 
         self.deinitSwapchain();
 
@@ -1294,23 +1431,36 @@ fn getInstanceProcAddress(instance: vk.Instance, procname: [*:0]const u8) vk.Pfn
     return proc orelse @ptrCast(std.c.dlsym(vk_loader.handle, procname));
 }
 
-fn debug_utils_messenger_callback(
+fn debugUtilsMessengerCallback(
     severity: vk.DebugUtilsMessageSeverityFlagsEXT,
     msg_type: vk.DebugUtilsMessageTypeFlagsEXT,
     callback_data: ?*const vk.DebugUtilsMessengerCallbackDataEXT,
     _: ?*anyopaque,
 ) callconv(vk.vulkan_call_conv) vk.Bool32 {
+    const default: [*:0]const u8 = "Unrecognized validation layer message";
+    const msg = (if (callback_data) |cb| cb.p_message else null) orelse default;
+    const id_name = (if (callback_data) |cb| cb.p_message_id_name else null) orelse default;
     const type_str = if (msg_type.general_bit_ext) "general" else if (msg_type.validation_bit_ext) "validation" else if (msg_type.performance_bit_ext) "performance" else if (msg_type.device_address_binding_bit_ext) "device addr" else "unknown";
-    const message: [*c]const u8 = if (callback_data) |cb_data| cb_data.p_message else "NO MESSAGE";
+    const log = std.log.scoped(.vulkan);
+    switch (severity) {
+        .{ .error_bit_ext = true } => log.err("[{s}, {s}] Message \n{s}", .{ type_str, id_name, msg }),
+        .{ .warning_bit_ext = true } => log.warn("[{s}, {s}] Message \n{s}", .{ type_str, id_name, msg }),
+        .{ .info_bit_ext = true } => log.info("[{s}, {s}] Message \n{s}", .{ type_str, id_name, msg }),
+        .{ .verbose_bit_ext = true } => log.debug("[{s}, {s}] Message \n{s}", .{ type_str, id_name, msg }),
+        else => log.info("[{s}, {s}] Message \n{s}", .{ type_str, id_name, msg }),
+    }
 
-    if (severity.verbose_bit_ext) {
-        std.log.debug("[{s}] Message:\n{s}", .{ type_str, message });
-    } else if (severity.warning_bit_ext) {
-        std.log.warn("[{s}] Message:\n{s}", .{ type_str, message });
-    } else if (severity.error_bit_ext) {
-        std.log.err("[{s}] Message:\n{s}", .{ type_str, message });
-    } else {
-        std.log.info("[{s}] Message:\n{s}", .{ type_str, message });
+    const data = callback_data orelse return .false;
+    if (data.object_count == 0 or data.p_objects == null) return .false;
+
+    const objects = data.p_objects.?[0..data.object_count];
+    for (objects) |obj| {
+        const name = if (obj.p_object_name) |ptr| std.mem.span(ptr) else "Unnamed";
+        std.debug.print("    | {s} 0x{x} {s}\n", .{ @tagName(obj.object_type), obj.object_handle, name });
+    }
+
+    if (severity.error_bit_ext and !std.mem.eql(u8, std.mem.span(id_name), "Loader Message")) {
+        @panic("vulkan error");
     }
 
     return .false;

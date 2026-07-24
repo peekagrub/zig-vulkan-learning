@@ -21,11 +21,11 @@ pub fn build(b: *std.Build) void {
 
     exe.root_module.addOptions("build_options", build_options);
 
-    const zlm = b.dependency("zlm", .{
+    const zig_glm = b.dependency("zig_glm", .{
         .target = target,
         .optimize = optimize,
     });
-    exe.root_module.addImport("glm", zlm.module("zlm"));
+    exe.root_module.addImport("glm", zig_glm.module("zig_glm"));
 
     const vulkan = b.dependency("vulkan", .{
         .registry = b.dependency("vulkan_headers", .{}).path("registry/vk.xml"),
@@ -52,25 +52,19 @@ pub fn build(b: *std.Build) void {
     }
     exe.root_module.addImport("vulkan", vulkan);
 
-    compileShaders(b, use_zig_shaders);
+    compileShaders(b, use_zig_shaders, zig_glm.module("zig_glm"));
 
     b.installArtifact(exe);
 
-    const run_step = b.step("run", "Run the app");
-
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.setCwd(b.path("zig-out/bin"));
-
-    run_step.dependOn(&run_cmd.step);
-
     run_cmd.step.dependOn(b.getInstallStep());
 
-    if (b.args) |args| {
-        run_cmd.addArgs(args);
-    }
+    const run_step = b.step("run", "Run the app");
+    run_step.dependOn(&run_cmd.step);
 }
 
-fn compileShaders(b: *std.Build, use_zig_shaders: bool) void {
+fn compileShaders(b: *std.Build, use_zig_shaders: bool, glm: *std.Build.Module) void {
     const shader_install = blk: {
         if (use_zig_shaders) {
             const spirv_target = b.resolveTargetQuery(.{
@@ -85,6 +79,7 @@ fn compileShaders(b: *std.Build, use_zig_shaders: bool) void {
                 .root_module = b.createModule(.{
                     .root_source_file = b.path("src/shaders/shader.zig"),
                     .target = spirv_target,
+                    .imports = &.{.{ .name = "glm", .module = glm }},
                 }),
                 .use_llvm = false,
             });
