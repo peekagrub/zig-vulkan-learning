@@ -15,13 +15,10 @@ pub fn build(b: *std.Build) void {
     const translate_c = b.dependency("translate_c", .{});
 
     const stb_image_header: Translator = .init(translate_c, .{
-        .c_source_file = b.addWriteFiles().add("c.h",
-            \\#include "stb_image.h"
-        ),
+        .c_source_file = b.dependency("stb", .{}).path("stb_image.h"),
         .target = target,
         .optimize = optimize,
     });
-    stb_image_header.addIncludePath(b.dependency("stb", .{}).path(""));
 
     const stb_image_impl = b.addLibrary(.{
         .root_module = b.createModule(.{
