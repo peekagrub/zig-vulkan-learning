@@ -1,5 +1,7 @@
 const std = @import("std");
 
+const Translator = @import("translate_c").Translator;
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -10,16 +12,48 @@ pub fn build(b: *std.Build) void {
     const use_zig_shaders = b.option(bool, "zig-shader", "Use Zig shaders instead of GLSL") orelse false;
     build_options.addOption(bool, "zig_shader", use_zig_shaders);
 
+    const translate_c = b.dependency("translate_c", .{});
+
+    const stb_image_header: Translator = .init(translate_c, .{
+        .c_source_file = b.addWriteFiles().add("c.h",
+            \\#include "stb_image.h"
+        ),
+        .target = target,
+        .optimize = optimize,
+    });
+    stb_image_header.addIncludePath(b.dependency("stb", .{}).path(""));
+
+    const stb_image_impl = b.addLibrary(.{
+        .root_module = b.createModule(.{
+            .link_libc = true,
+            .target = target,
+            .optimize = optimize,
+        }),
+        .name = "stb_image",
+    });
+    stb_image_impl.root_module.addCSourceFile(.{ .file = b.addWriteFiles().add("stb_image.c",
+        \\#define STB_IMAGE_IMPLEMENTATION
+        \\#include "stb_image.h"
+    ) });
+    stb_image_impl.root_module.addIncludePath(b.dependency("stb", .{}).path(""));
+
     const exe = b.addExecutable(.{
         .name = "zig_vulkan_learning",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
+            .imports = &.{
+                .{
+                    .name = "stb_image",
+                    .module = stb_image_header.mod,
+                },
+            },
         }),
     });
 
     exe.root_module.addOptions("build_options", build_options);
+    exe.root_module.linkLibrary(stb_image_impl);
 
     const zig_glm = b.dependency("zig_glm", .{
         .target = target,

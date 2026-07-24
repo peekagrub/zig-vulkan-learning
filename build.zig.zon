@@ -23,6 +23,14 @@
             .url = "git+https://codeberg.org/games-by-mason/glfw_zig#398e67ad42750ae16e4d11d4abb1e7455c0d0139",
             .hash = "glfw-3.4.0-a4Mg88DIBgAhxrur_Nm1I6n3nFdyVhaG8CK01QBiyCZe",
         },
+        .stb = .{
+            .url = "git+https://github.com/nothings/stb.git#31c1ad37456438565541f4919958214b6e762fb4",
+            .hash = "N-V-__8AAN1DTgAKvlSQnjJwSg4ZY2JP5OHmzKOcA4BewA4Y",
+        },
+        .translate_c = .{
+            .url = "git+https://codeberg.org/ziglang/translate-c?ref=zig-0.16.x#6fe0ffc4549f15c5f2d9432c2b4460ba90ff85ac",
+            .hash = "translate_c-1.0.0-Q_BUWo_5BgD4flHdUhA31zOz0XvZk9k7lQv1ouzyNXj2",
+        },
     },
     .paths = .{
         "build.zig",
