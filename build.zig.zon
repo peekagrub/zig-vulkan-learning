@@ -20,8 +20,8 @@
             .path = "../zig-glm",
         },
         .glfw = .{
-            .url = "git+https://codeberg.org/games-by-mason/glfw_zig#398e67ad42750ae16e4d11d4abb1e7455c0d0139",
-            .hash = "glfw-3.4.0-a4Mg88DIBgAhxrur_Nm1I6n3nFdyVhaG8CK01QBiyCZe",
+            .url = "git+https://github.com/allyourcodebase/glfw#74b53d74a79f66af4e0c620dd37a38796f015770",
+            .hash = "glfw-0.0.0-R5AeUroIGgByZTBiH9I-eE2y7IQ5H3Vmqi9_67OFLOZ2",
         },
         .stb = .{
             .url = "git+https://github.com/nothings/stb.git#31c1ad37456438565541f4919958214b6e762fb4",

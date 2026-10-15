@@ -1,10 +1,10 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const build_options = @import("build_options");
 
 const vk = @import("vulkan");
 const glm = @import("glm").as(f32, .Vulkan);
 const glfw = @import("glfw");
+const stbi = @import("stb_image");
 
 const util = @import("util.zig");
 
@@ -139,6 +139,52 @@ const Buffer = struct {
     }
 };
 
+const Image = struct {
+    width: u32 = 0,
+    height: u32 = 0,
+    depth: u32 = 0,
+    handle: vk.Image = .null_handle,
+    memory: vk.DeviceMemory = .null_handle,
+
+    fn init(
+        width: u32,
+        height: u32,
+        depth: u32,
+        format: vk.Format,
+        tiling: vk.ImageTiling,
+        usage: vk.ImageUsageFlags,
+        properties: vk.MemoryPropertyFlags,
+        app: *const HelloTriangleApp,
+    ) !@This() {
+        const image = try app.device.createImage(&vk.ImageCreateInfo{
+            .image_type = .@"2d",
+            .format = format,
+            .extent = .{ .width = width, .height = height, .depth = depth },
+            .mip_levels = 1,
+            .array_layers = 1,
+            .samples = .{ .@"1_bit" = true },
+            .tiling = tiling,
+            .usage = usage,
+            .sharing_mode = .exclusive,
+            .initial_layout = .undefined,
+        }, null);
+        errdefer app.device.destroyImage(image, null);
+
+        const mem_requirments = app.device.getImageMemoryRequirements(image);
+
+        const memory = try app.allocate(mem_requirments, properties);
+
+        try app.device.bindImageMemory(image, memory, 0);
+
+        return .{ .width = width, .height = height, .depth = depth, .handle = image, .memory = memory };
+    }
+
+    fn deinit(self: *Image, app: *const HelloTriangleApp) void {
+        app.device.destroyImage(self.handle, null);
+        app.device.freeMemory(self.memory, null);
+    }
+};
+
 pub const HelloTriangleApp = struct {
     const Self = @This();
 
@@ -169,6 +215,8 @@ pub const HelloTriangleApp = struct {
     descriptor_set_layout: vk.DescriptorSetLayout = .null_handle,
     pipeline_layout: vk.PipelineLayout = .null_handle,
     graphics_pipeline: vk.Pipeline = .null_handle,
+
+    texture: Image = .{},
 
     draw_data: Buffer = .{},
 
@@ -293,6 +341,8 @@ pub const HelloTriangleApp = struct {
 
         try self.createCommandPool();
         errdefer self.device.destroyCommandPool(self.command_pool, null);
+
+        try self.createTextureImage();
 
         try self.createDataBuffers();
         errdefer {
@@ -444,10 +494,15 @@ pub const HelloTriangleApp = struct {
 
         var feature_chain = struct {
             feature: vk.PhysicalDeviceFeatures2 = .{
-                .features = .{},
+                .features = .{
+                    .shader_int_16 = .true,
+                },
             },
             vulkan_1_1: vk.PhysicalDeviceVulkan11Features = .{
                 .shader_draw_parameters = .true,
+            },
+            vulkan_1_2: vk.PhysicalDeviceVulkan12Features = .{
+                .shader_int_8 = .true,
             },
             vulkan_1_3: vk.PhysicalDeviceVulkan13Features = .{
                 .synchronization_2 = .true,
@@ -573,10 +628,7 @@ pub const HelloTriangleApp = struct {
     }
 
     fn createGraphicsPipeline(self: *Self) !void {
-        const shader_path = if (build_options.zig_shader)
-            "shaders/zig.spv"
-        else
-            "shaders/slang.spv";
+        const shader_path = "shaders/slang.spv";
 
         const shader = try Io.Dir.readFileAlloc(Io.Dir.cwd(), self.io, shader_path, self.allocator, .unlimited);
         defer self.allocator.free(shader);
@@ -708,12 +760,114 @@ pub const HelloTriangleApp = struct {
         self.command_pool = try self.device.createCommandPool(&pool_info, null);
     }
 
+    fn createTextureImage(self: *Self) !void {
+        var tex_width: c_int = undefined;
+        var tex_height: c_int = undefined;
+        var tex_channels: c_int = undefined;
+
+        const pixels: ?[*]stbi.stbi_uc = stbi.stbi_load("textures/texture.jpg", &tex_width, &tex_height, &tex_channels, stbi.STBI_rgb_alpha);
+        defer (stbi.stbi_image_free(pixels));
+        if (pixels == null) {
+            return error.ImageLoadFailed;
+        }
+
+        const img_width: u32 = @intCast(tex_width);
+        const img_height: u32 = @intCast(tex_height);
+
+        const image_size: vk.DeviceSize = img_width * img_height * stbi.STBI_rgb_alpha;
+
+        var staging_buffer = try Buffer.init(
+            image_size,
+            .{ .transfer_src_bit = true },
+            .{ .host_visible_bit = true, .host_coherent_bit = true },
+            self,
+        );
+        defer staging_buffer.deinit(self);
+
+        {
+            try staging_buffer.map(0, image_size, .{}, self);
+            defer staging_buffer.unmap(self);
+
+            try staging_buffer.fill(stbi.stbi_uc, @ptrCast(pixels.?[0..image_size]));
+        }
+
+        self.texture = try Image.init(
+            img_width,
+            img_height,
+            1,
+            .r8g8b8a8_srgb,
+            .optimal,
+            .{ .transfer_dst_bit = true, .sampled_bit = true },
+            .{ .device_local_bit = true },
+            self,
+        );
+        errdefer self.texture.deinit(self);
+
+        const command_buffer = try self.beginSingleTimeCommand();
+        try self.transitionImageLayout(command_buffer, self.texture, .undefined, .transfer_dst_optimal);
+        self.copyBufferToImage(command_buffer, staging_buffer, self.texture, img_width, img_height);
+        try self.transitionImageLayout(command_buffer, self.texture, .transfer_dst_optimal, .shader_read_only_optimal);
+        const fence = try self.endSingleTimeCommand(command_buffer);
+        self.awaitSingleTimeCommand(command_buffer, fence);
+    }
+
+    fn transitionImageLayout(
+        self: *const Self,
+        command_buffer: vk.CommandBuffer,
+        image: Image,
+        old_layout: vk.ImageLayout,
+        new_layout: vk.ImageLayout,
+    ) !void {
+        var barrier = vk.ImageMemoryBarrier{
+            .old_layout = old_layout,
+            .new_layout = new_layout,
+            .src_access_mask = .{},
+            .dst_access_mask = .{},
+            .src_queue_family_index = vk.QUEUE_FAMILY_IGNORED,
+            .dst_queue_family_index = vk.QUEUE_FAMILY_IGNORED,
+            .image = image.handle,
+            .subresource_range = .{
+                .aspect_mask = .{ .color_bit = true },
+                .level_count = 1,
+                .layer_count = 1,
+                .base_mip_level = 0,
+                .base_array_layer = 0,
+            },
+        };
+
+        var source_stage: vk.PipelineStageFlags = undefined;
+        var destination_stage: vk.PipelineStageFlags = undefined;
+
+        if (old_layout == .undefined and new_layout == .transfer_dst_optimal) {
+            barrier.src_access_mask = .{};
+            barrier.dst_access_mask = .{ .transfer_write_bit = true };
+
+            source_stage = .{ .top_of_pipe_bit = true };
+            destination_stage = .{ .transfer_bit = true };
+        } else if (old_layout == .transfer_dst_optimal and new_layout == .shader_read_only_optimal) {
+            barrier.src_access_mask = .{ .transfer_write_bit = true };
+            barrier.dst_access_mask = .{ .shader_read_bit = true };
+
+            source_stage = .{ .transfer_bit = true };
+            destination_stage = .{ .fragment_shader_bit = true };
+        } else {
+            return error.UnsupportedLayoutTransition;
+        }
+
+        self.device.cmdPipelineBarrier(command_buffer, source_stage, destination_stage, .{}, null, null, &.{barrier});
+    }
+
     fn createDataBuffers(self: *Self) !void {
         const vertices_size: u64 = @sizeOf(@TypeOf(vertices));
         const indices_size: u64 = @sizeOf(@TypeOf(indices));
         const buffer_size = vertices_size + indices_size;
 
-        var staging_buffer = try Buffer.init(buffer_size, .{ .transfer_src_bit = true }, .{ .host_visible_bit = true, .host_coherent_bit = true }, self);
+        var staging_buffer = try Buffer.init(
+            buffer_size,
+            .{ .transfer_src_bit = true },
+            .{ .host_visible_bit = true, .host_coherent_bit = true },
+            self,
+        );
         defer staging_buffer.deinit(self);
 
         {
@@ -730,17 +884,17 @@ pub const HelloTriangleApp = struct {
             try staging_buffer.fill(u16, &indices);
         }
 
-        self.draw_data = try Buffer.init(buffer_size, .{ .vertex_buffer_bit = true, .index_buffer_bit = true, .transfer_dst_bit = true }, .{ .device_local_bit = true }, self);
+        self.draw_data = try Buffer.init(
+            buffer_size,
+            .{ .vertex_buffer_bit = true, .index_buffer_bit = true, .transfer_dst_bit = true },
+            .{ .device_local_bit = true },
+            self,
+        );
 
         const fence, const copy_command_buffer = try self.copyBuffer(staging_buffer, self.draw_data);
-        defer {
-            self.device.freeCommandBuffers(self.command_pool, &.{copy_command_buffer});
-            self.device.destroyFence(fence, null);
-        }
+        defer self.awaitSingleTimeCommand(copy_command_buffer, fence);
 
         try self.createUniformBuffer();
-
-        _ = try self.device.waitForFences(&.{fence}, .true, std.math.maxInt(u64));
     }
 
     fn createUniformBuffer(self: *Self) !void {
@@ -763,32 +917,31 @@ pub const HelloTriangleApp = struct {
         if (src.size != dest.size) {
             return error.MismatchedBufferSize;
         }
-
-        const submit_fence = try self.device.createFence(&vk.FenceCreateInfo{
-            .flags = .{ .signaled_bit = false },
-        }, null);
-
-        const alloc_info = vk.CommandBufferAllocateInfo{
-            .command_pool = self.command_pool,
-            .level = .primary,
-            .command_buffer_count = 1,
-        };
-
-        var copy_command_buffer: vk.CommandBuffer = undefined;
-        try self.device.allocateCommandBuffers(&alloc_info, @ptrCast(&copy_command_buffer));
-
-        try self.device.beginCommandBuffer(copy_command_buffer, &.{ .flags = .{ .one_time_submit_bit = true } });
+        const copy_command_buffer = try self.beginSingleTimeCommand();
 
         self.device.cmdCopyBuffer(copy_command_buffer, src.handle, dest.handle, &.{.{ .src_offset = 0, .dst_offset = 0, .size = src.size }});
 
-        try self.device.endCommandBuffer(copy_command_buffer);
-
-        try self.graphics_queue.submit(&.{vk.SubmitInfo{
-            .command_buffer_count = 1,
-            .p_command_buffers = &.{copy_command_buffer},
-        }}, submit_fence);
+        const submit_fence = try self.endSingleTimeCommand(copy_command_buffer);
 
         return .{ submit_fence, copy_command_buffer };
+    }
+
+    fn copyBufferToImage(self: *const Self, command_buffer: vk.CommandBuffer, buffer: Buffer, image: Image, width: u32, height: u32) void {
+        const region = vk.BufferImageCopy{
+            .buffer_offset = 0,
+            .buffer_row_length = 0,
+            .buffer_image_height = 0,
+            .image_subresource = .{
+                .aspect_mask = .{ .color_bit = true },
+                .mip_level = 0,
+                .base_array_layer = 0,
+                .layer_count = 1,
+            },
+            .image_offset = .{ .x = 0, .y = 0, .z = 0 },
+            .image_extent = .{ .width = width, .height = height, .depth = 1 },
+        };
+
+        self.device.cmdCopyBufferToImage(command_buffer, buffer.handle, image.handle, .transfer_dst_optimal, &.{region});
     }
 
     fn allocate(self: *const Self, requirements: vk.MemoryRequirements, properties: vk.MemoryPropertyFlags) !vk.DeviceMemory {
@@ -856,6 +1009,45 @@ pub const HelloTriangleApp = struct {
         }
     }
 
+    fn beginSingleTimeCommand(self: *const Self) !vk.CommandBuffer {
+        const alloc_info = vk.CommandBufferAllocateInfo{
+            .command_pool = self.command_pool,
+            .level = .primary,
+            .command_buffer_count = 1,
+        };
+
+        var command_buffer: vk.CommandBuffer = undefined;
+
+        try self.device.allocateCommandBuffers(&alloc_info, @ptrCast(&command_buffer));
+
+        try self.device.beginCommandBuffer(command_buffer, &vk.CommandBufferBeginInfo{
+            .flags = .{ .one_time_submit_bit = true },
+        });
+
+        return command_buffer;
+    }
+
+    fn endSingleTimeCommand(self: *const Self, command_buffer: vk.CommandBuffer) !vk.Fence {
+        const submit_fence = try self.device.createFence(&vk.FenceCreateInfo{
+            .flags = .{ .signaled_bit = false },
+        }, null);
+
+        try self.device.endCommandBuffer(command_buffer);
+
+        try self.graphics_queue.submit(&.{vk.SubmitInfo{
+            .command_buffer_count = 1,
+            .p_command_buffers = &.{command_buffer},
+        }}, submit_fence);
+
+        return submit_fence;
+    }
+
+    fn awaitSingleTimeCommand(self: *const Self, command_buffer: vk.CommandBuffer, fence: vk.Fence) void {
+        _ = self.device.waitForFences(&.{fence}, .true, std.math.maxInt(u64)) catch {};
+        self.device.freeCommandBuffers(self.command_pool, &.{command_buffer});
+        self.device.destroyFence(fence, null);
+    }
+
     fn createCommandBuffers(self: *Self) !void {
         const alloc_info = vk.CommandBufferAllocateInfo{
             .command_pool = self.command_pool,
@@ -906,7 +1098,7 @@ pub const HelloTriangleApp = struct {
 
         try self.device.beginCommandBuffer(command_buffer, &.{});
 
-        self.transitionImageLayout(
+        self.transitionImageLayout2(
             image_index,
             .undefined,
             .color_attachment_optimal,
@@ -962,7 +1154,7 @@ pub const HelloTriangleApp = struct {
             self.device.cmdDrawIndexed(command_buffer, @intCast(indices.len), 1, 0, 0, 0);
         }
 
-        self.transitionImageLayout(
+        self.transitionImageLayout2(
             image_index,
             .color_attachment_optimal,
             .present_src_khr,
@@ -975,7 +1167,7 @@ pub const HelloTriangleApp = struct {
         try self.device.endCommandBuffer(command_buffer);
     }
 
-    fn transitionImageLayout(
+    fn transitionImageLayout2(
         self: *const Self,
         image_index: u32,
         old_layout: vk.ImageLayout,
@@ -1360,6 +1552,8 @@ pub const HelloTriangleApp = struct {
         for (&self.uniform_buffers) |*ubo| {
             ubo.deinit(self);
         }
+
+        self.texture.deinit(self);
 
         self.device.destroyCommandPool(self.command_pool, null);
 

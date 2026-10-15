@@ -5,12 +5,12 @@ const Translator = @import("translate_c").Translator;
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    const build_options = b.addOptions();
 
     const shared = b.option(bool, "shared", "Link against shared GLFW.");
 
-    const use_zig_shaders = b.option(bool, "zig-shader", "Use Zig shaders instead of GLSL") orelse false;
-    build_options.addOption(bool, "zig_shader", use_zig_shaders);
+    // const build_options = b.addOptions();
+    // const use_zig_shaders = b.option(bool, "zig-shader", "Use Zig shaders instead of GLSL") orelse false;
+    // build_options.addOption(bool, "zig_shader", use_zig_shaders);
 
     const translate_c = b.dependency("translate_c", .{});
 
@@ -49,7 +49,6 @@ pub fn build(b: *std.Build) void {
         }),
     });
 
-    exe.root_module.addOptions("build_options", build_options);
     exe.root_module.linkLibrary(stb_image_impl);
 
     const zig_glm = b.dependency("zig_glm", .{
@@ -79,11 +78,13 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .shared = shared,
         });
-        exe.root_module.linkLibrary(glfw.artifact("glfw3"));
+        exe.root_module.linkLibrary(glfw.artifact("glfw"));
     }
     exe.root_module.addImport("vulkan", vulkan);
 
-    compileShaders(b, use_zig_shaders, zig_glm.module("zig_glm"));
+    // zig shader currently doesn't compile to valid SPIR-V
+    compileShaders(b, false, zig_glm.module("zig_glm"));
+    copyTextures(b);
 
     b.installArtifact(exe);
 
@@ -142,4 +143,15 @@ fn compileShaders(b: *std.Build, use_zig_shaders: bool, glm: *std.Build.Module) 
         }
     };
     b.getInstallStep().dependOn(&shader_install.step);
+}
+
+fn copyTextures(b: *std.Build) void {
+    const install = b.getInstallStep();
+    const install_textures = b.addInstallDirectory(.{
+        .source_dir = b.path("src/textures"),
+        .install_dir = .{ .bin = {} },
+        .install_subdir = "textures",
+    });
+
+    install.dependOn(&install_textures.step);
 }
