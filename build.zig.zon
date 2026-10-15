@@ -17,7 +17,7 @@
             .hash = "zglfw-0.10.0-dev-zgVDNNu5IQAk-UK7gIg0LWMmMzxj4sK9xCSTisLhjgI1",
         },
         .zig_glm = .{
-            .path = "../zig-glm",
+            .path = "zig-glm",
         },
         .glfw = .{
             .url = "git+https://github.com/allyourcodebase/glfw#74b53d74a79f66af4e0c620dd37a38796f015770",
