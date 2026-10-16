@@ -191,9 +191,9 @@ pub const HelloTriangleApp = struct {
     allocator: Allocator,
     io: Io,
 
-    window: *glfw.Window = undefined,
+    start_time: Io.Clock.Timestamp,
 
-    start_time: Io.Timestamp = .zero,
+    window: *glfw.Window = undefined,
 
     vkb: vk.BaseWrapper = undefined,
     instance: vk.InstanceProxy = undefined,
@@ -236,7 +236,7 @@ pub const HelloTriangleApp = struct {
     framebuffer_resized: bool = false,
 
     pub fn init(width: u16, height: u16, name: [:0]const u8, allocator: Allocator, io: Io) !Self {
-        var self: Self = .{ .allocator = allocator, .io = io };
+        var self = Self{ .allocator = allocator, .io = io, .start_time = .now(io, .awake) };
 
         try self.initWindow(width, height, name);
         errdefer self.deinitWindow();
@@ -1260,8 +1260,8 @@ pub const HelloTriangleApp = struct {
     }
 
     fn updateUniformBuffer(self: *Self, current_image: usize) !void {
-        const time = self.start_time.untilNow(self.io, .cpu_process);
-        const time_seconds: f32 = @as(f32, @floatFromInt(time.toNanoseconds())) / std.time.ns_per_s;
+        const time = self.start_time.untilNow(self.io);
+        const time_seconds: f64 = @as(f64, @floatFromInt(time.raw.toNanoseconds())) / std.time.ns_per_s;
 
         const width: f32, const height: f32 = blk: {
             break :blk .{
@@ -1271,7 +1271,7 @@ pub const HelloTriangleApp = struct {
         };
 
         const ubo = UniformBufferObject{
-            .model = glm.Mat4.createAngleAxis(glm.Vec3.unitZ, std.math.degreesToRadians(90.0) * time_seconds),
+            .model = glm.Mat4.createAngleAxis(glm.Vec3.unitZ, @floatCast(std.math.degreesToRadians(90.0) * time_seconds)),
             .view = glm.Mat4.createLookAt(glm.Vec3.all(2), glm.Vec3.zero, glm.Vec3.unitZ),
             .proj = glm.Mat4.createPerspective(std.math.degreesToRadians(45), width / height, 0.1, 10),
         };
