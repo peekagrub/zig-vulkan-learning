@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 
 const vk = @import("vulkan");
 const glm = @import("glm").as(f32, .Vulkan);
@@ -628,7 +629,10 @@ pub const HelloTriangleApp = struct {
     }
 
     fn createGraphicsPipeline(self: *Self) !void {
-        const shader_path = "shaders/slang.spv";
+        const shader_path = if (build_options.zig_shader)
+            "shaders/zig.spv"
+        else
+            "shaders/slang.spv";
 
         const shader = try Io.Dir.readFileAlloc(Io.Dir.cwd(), self.io, shader_path, self.allocator, .unlimited);
         defer self.allocator.free(shader);
@@ -1644,13 +1648,14 @@ fn debugUtilsMessengerCallback(
         else => log.info("[{s}, {s}] Message \n{s}", .{ type_str, id_name, msg }),
     }
 
-    const data = callback_data orelse return .false;
-    if (data.object_count == 0 or data.p_objects == null) return .false;
-
-    const objects = data.p_objects.?[0..data.object_count];
-    for (objects) |obj| {
-        const name = if (obj.p_object_name) |ptr| std.mem.span(ptr) else "Unnamed";
-        std.debug.print("    | {s} 0x{x} {s}\n", .{ @tagName(obj.object_type), obj.object_handle, name });
+    if (callback_data) |data| {
+        if (data.object_count != 0 and data.p_objects != null) {
+            const objects = data.p_objects.?[0..data.object_count];
+            for (objects) |obj| {
+                const name = if (obj.p_object_name) |ptr| std.mem.span(ptr) else "Unnamed";
+                std.debug.print("    | {s} 0x{x} {s}\n", .{ @tagName(obj.object_type), obj.object_handle, name });
+            }
+        }
     }
 
     if (severity.error_bit_ext and !std.mem.eql(u8, std.mem.span(id_name), "Loader Message")) {

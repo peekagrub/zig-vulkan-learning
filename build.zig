@@ -8,9 +8,10 @@ pub fn build(b: *std.Build) void {
 
     const shared = b.option(bool, "shared", "Link against shared GLFW.");
 
-    // const build_options = b.addOptions();
-    // const use_zig_shaders = b.option(bool, "zig-shader", "Use Zig shaders instead of GLSL") orelse false;
-    // build_options.addOption(bool, "zig_shader", use_zig_shaders);
+    const build_options = b.addOptions();
+    // const use_zig_shaders = b.option(bool, "zig-shader", "Use Zig shaders instead of Slang") orelse false;
+    const use_zig_shaders = false;
+    build_options.addOption(bool, "zig_shader", use_zig_shaders);
 
     const translate_c = b.dependency("translate_c", .{});
 
@@ -49,6 +50,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
 
+    exe.root_module.addOptions("build_options", build_options);
     exe.root_module.linkLibrary(stb_image_impl);
 
     const zig_glm = b.dependency("zig_glm", .{
@@ -83,7 +85,7 @@ pub fn build(b: *std.Build) void {
     exe.root_module.addImport("vulkan", vulkan);
 
     // zig shader currently doesn't compile to valid SPIR-V
-    compileShaders(b, false, zig_glm.module("zig_glm"));
+    compileShaders(b, use_zig_shaders, zig_glm.module("zig_glm"));
     copyTextures(b);
 
     b.installArtifact(exe);
