@@ -630,16 +630,21 @@ pub const HelloTriangleApp = struct {
     }
 
     fn createDescriptorSetLayout(self: *Self) !void {
-        const ubo_layout_binding = vk.DescriptorSetLayoutBinding{
+        const bindings = [_]vk.DescriptorSetLayoutBinding{ vk.DescriptorSetLayoutBinding{
             .binding = 0,
             .descriptor_type = .uniform_buffer,
             .descriptor_count = 1,
             .stage_flags = .{ .vertex_bit = true },
-        };
+        }, vk.DescriptorSetLayoutBinding{
+            .binding = 1,
+            .descriptor_type = .combined_image_sampler,
+            .descriptor_count = 1,
+            .stage_flags = .{ .fragment_bit = true },
+        } };
 
         self.descriptor_set_layout = try self.device.createDescriptorSetLayout(&.{
-            .binding_count = 1,
-            .p_bindings = &.{ubo_layout_binding},
+            .binding_count = bindings.len,
+            .p_bindings = (&bindings).ptr,
         }, null);
     }
 
@@ -1010,16 +1015,19 @@ pub const HelloTriangleApp = struct {
     }
 
     fn createDescriptorPool(self: *Self) !void {
-        const pool_size = vk.DescriptorPoolSize{
+        const pool_sizes = [_]vk.DescriptorPoolSize{ vk.DescriptorPoolSize{
             .type = .uniform_buffer,
             .descriptor_count = max_frames_in_flight,
-        };
+        }, vk.DescriptorPoolSize{
+            .type = .combined_image_sampler,
+            .descriptor_count = max_frames_in_flight,
+        } };
 
         const pool_info = vk.DescriptorPoolCreateInfo{
             .flags = .{ .free_descriptor_set_bit = true },
             .max_sets = max_frames_in_flight,
-            .pool_size_count = 1,
-            .p_pool_sizes = &.{pool_size},
+            .pool_size_count = pool_sizes.len,
+            .p_pool_sizes = (&pool_sizes).ptr,
         };
 
         self.descriptor_pool = try self.device.createDescriptorPool(&pool_info, null);
@@ -1029,7 +1037,7 @@ pub const HelloTriangleApp = struct {
         const layouts = [1]vk.DescriptorSetLayout{self.descriptor_set_layout} ** max_frames_in_flight;
         const alloc_info = vk.DescriptorSetAllocateInfo{
             .descriptor_pool = self.descriptor_pool,
-            .descriptor_set_count = @intCast(layouts.len),
+            .descriptor_set_count = layouts.len,
             .p_set_layouts = &layouts,
         };
 
@@ -1197,7 +1205,7 @@ pub const HelloTriangleApp = struct {
                 .extent = self.swapchain_extent,
             }});
 
-            self.device.cmdDrawIndexed(command_buffer, @intCast(indices.len), 1, 0, 0, 0);
+            self.device.cmdDrawIndexed(command_buffer, indices.len, 1, 0, 0, 0);
         }
 
         self.transitionImageLayout2(
@@ -1337,7 +1345,7 @@ pub const HelloTriangleApp = struct {
 
     fn createShaderModule(self: *const Self, code: []const u8) !vk.ShaderModule {
         const shader_create_info = vk.ShaderModuleCreateInfo{
-            .code_size = @intCast(code.len),
+            .code_size = code.len,
             .p_code = @ptrCast(@alignCast(code.ptr)),
         };
 
