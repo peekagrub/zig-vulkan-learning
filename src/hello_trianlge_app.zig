@@ -90,11 +90,11 @@ const Buffer = struct {
         return .{ .size = size, .handle = buffer, .memory = memory };
     }
 
-    fn deinit(self: *Buffer, app: *const HelloTriangleApp) void {
-        self.unmap(app);
+    fn deinit(self: *Buffer, device: vk.DeviceProxy) void {
+        self.unmap(device);
 
-        app.device.destroyBuffer(self.handle, null);
-        app.device.freeMemory(self.memory, null);
+        device.destroyBuffer(self.handle, null);
+        device.freeMemory(self.memory, null);
     }
 
     fn fill(self: *Buffer, SourceType: type, source: []const SourceType) !void {
@@ -123,17 +123,17 @@ const Buffer = struct {
         }
     }
 
-    fn map(self: *Buffer, offset: u64, size: u64, flags: vk.MemoryMapFlags, app: *const HelloTriangleApp) !void {
+    fn map(self: *Buffer, offset: u64, size: u64, flags: vk.MemoryMapFlags, device: vk.DeviceProxy) !void {
         if (self.data != null) {
             return error.IsStillMapped;
         }
-        self.data = try app.device.mapMemory(self.memory, offset, size, flags);
+        self.data = try device.mapMemory(self.memory, offset, size, flags);
         self.mapped_size = size;
     }
 
-    fn unmap(self: *Buffer, app: *const HelloTriangleApp) void {
+    fn unmap(self: *Buffer, device: vk.DeviceProxy) void {
         if (self.data != null) {
-            app.device.unmapMemory(self.memory);
+            device.unmapMemory(self.memory);
             self.data = null;
             self.mapped_size = 0;
         }
@@ -180,9 +180,9 @@ const Image = struct {
         return .{ .width = width, .height = height, .depth = depth, .handle = image, .memory = memory };
     }
 
-    fn deinit(self: *Image, app: *const HelloTriangleApp) void {
-        app.device.destroyImage(self.handle, null);
-        app.device.freeMemory(self.memory, null);
+    fn deinit(self: *Image, device: vk.DeviceProxy) void {
+        device.destroyImage(self.handle, null);
+        device.freeMemory(self.memory, null);
     }
 };
 
@@ -347,9 +347,9 @@ pub const HelloTriangleApp = struct {
 
         try self.createDataBuffers();
         errdefer {
-            self.draw_data.deinit(self);
+            self.draw_data.deinit(self.device);
             for (&self.uniform_buffers) |*ubo| {
-                ubo.deinit(self);
+                ubo.deinit(self.device);
             }
         }
 
@@ -786,11 +786,11 @@ pub const HelloTriangleApp = struct {
             .{ .host_visible_bit = true, .host_coherent_bit = true },
             self,
         );
-        defer staging_buffer.deinit(self);
+        defer staging_buffer.deinit(self.device);
 
         {
-            try staging_buffer.map(0, image_size, .{}, self);
-            defer staging_buffer.unmap(self);
+            try staging_buffer.map(0, image_size, .{}, self.device);
+            defer staging_buffer.unmap(self.device);
 
             try staging_buffer.fill(stbi.stbi_uc, @ptrCast(pixels.?[0..image_size]));
         }
@@ -805,7 +805,7 @@ pub const HelloTriangleApp = struct {
             .{ .device_local_bit = true },
             self,
         );
-        errdefer self.texture.deinit(self);
+        errdefer self.texture.deinit(self.device);
 
         const command_buffer = try self.beginSingleTimeCommand();
         try self.transitionImageLayout(command_buffer, self.texture, .undefined, .transfer_dst_optimal);
@@ -872,18 +872,18 @@ pub const HelloTriangleApp = struct {
             .{ .host_visible_bit = true, .host_coherent_bit = true },
             self,
         );
-        defer staging_buffer.deinit(self);
+        defer staging_buffer.deinit(self.device);
 
         {
-            try staging_buffer.map(0, vertices_size, .{}, self);
-            defer staging_buffer.unmap(self);
+            try staging_buffer.map(0, vertices_size, .{}, self.device);
+            defer staging_buffer.unmap(self.device);
 
             try staging_buffer.fill(Vertex, &vertices);
         }
 
         {
-            try staging_buffer.map(vertices_size, indices_size, .{}, self);
-            defer staging_buffer.unmap(self);
+            try staging_buffer.map(vertices_size, indices_size, .{}, self.device);
+            defer staging_buffer.unmap(self.device);
 
             try staging_buffer.fill(u16, &indices);
         }
@@ -894,6 +894,7 @@ pub const HelloTriangleApp = struct {
             .{ .device_local_bit = true },
             self,
         );
+        errdefer self.draw_data.deinit(self.device);
 
         const fence, const copy_command_buffer = try self.copyBuffer(staging_buffer, self.draw_data);
         defer self.awaitSingleTimeCommand(copy_command_buffer, fence);
@@ -906,14 +907,14 @@ pub const HelloTriangleApp = struct {
         errdefer {
             for (&self.uniform_buffers) |*ubo| {
                 if (ubo.handle != .null_handle) {
-                    ubo.deinit(self);
+                    ubo.deinit(self.device);
                 }
             }
         }
 
         for (&self.uniform_buffers) |*ubo| {
             ubo.* = try Buffer.init(size, .{ .uniform_buffer_bit = true }, .{ .host_visible_bit = true, .host_coherent_bit = true }, self);
-            try ubo.map(0, size, .{}, self);
+            try ubo.map(0, size, .{}, self.device);
         }
     }
 
@@ -1552,12 +1553,12 @@ pub const HelloTriangleApp = struct {
 
         self.device.destroyDescriptorPool(self.descriptor_pool, null);
 
-        self.draw_data.deinit(self);
+        self.draw_data.deinit(self.device);
         for (&self.uniform_buffers) |*ubo| {
-            ubo.deinit(self);
+            ubo.deinit(self.device);
         }
 
-        self.texture.deinit(self);
+        self.texture.deinit(self.device);
 
         self.device.destroyCommandPool(self.command_pool, null);
 
