@@ -201,6 +201,7 @@ pub const HelloTriangleApp = struct {
     debug_messenger: if (use_validation) vk.DebugUtilsMessengerEXT else void = undefined,
     surface: vk.SurfaceKHR = .null_handle,
 
+    supports_anisotropy: bool = false,
     physical_device: vk.PhysicalDevice = .null_handle,
     device: vk.DeviceProxy = undefined,
 
@@ -219,6 +220,7 @@ pub const HelloTriangleApp = struct {
 
     texture: Image = .{},
     texture_image_view: vk.ImageView = .null_handle,
+    texture_sampler: vk.Sampler = .null_handle,
 
     draw_data: Buffer = .{},
 
@@ -350,6 +352,9 @@ pub const HelloTriangleApp = struct {
         try self.createTextureImageView();
         errdefer self.device.destroyImageView(self.texture_image_view, null);
 
+        try self.createTextureSampler();
+        errdefer self.device.destroySampler(self.texture_sampler, null);
+
         try self.createDataBuffers();
         errdefer {
             self.draw_data.deinit(self.device);
@@ -463,12 +468,22 @@ pub const HelloTriangleApp = struct {
             return error.NoDevices;
         }
 
+        var suitable_pdev: vk.PhysicalDevice = .null_handle;
+
         for (physical_devices) |pdev| {
-            if (try self.isDeviceSuitable(pdev)) {
+            const is_suitable, const supports_anisotropy = try self.isDeviceSuitable(pdev);
+            if (is_suitable and supports_anisotropy) {
+                self.supports_anisotropy = true;
                 self.physical_device = pdev;
                 break;
+            } else if (is_suitable and !supports_anisotropy) {
+                suitable_pdev = pdev;
             }
-        } else {
+        }
+
+        if (self.physical_device == .null_handle and suitable_pdev != .null_handle) {
+            self.physical_device = suitable_pdev;
+        } else if (self.physical_device == .null_handle) {
             std.log.err("Found no suitable GPU", .{});
             return error.NoSuitableDevices;
         }
@@ -499,17 +514,9 @@ pub const HelloTriangleApp = struct {
         };
 
         var feature_chain = struct {
-            feature: vk.PhysicalDeviceFeatures2 = .{
-                .features = .{
-                    .shader_int_16 = .true,
-                },
-            },
-            vulkan_1_1: vk.PhysicalDeviceVulkan11Features = .{
-                .shader_draw_parameters = .true,
-            },
-            vulkan_1_2: vk.PhysicalDeviceVulkan12Features = .{
-                .shader_int_8 = .true,
-            },
+            feature: vk.PhysicalDeviceFeatures2 = .{ .features = .{
+                .sampler_anisotropy = .true,
+            } },
             vulkan_1_3: vk.PhysicalDeviceVulkan13Features = .{
                 .synchronization_2 = .true,
                 .dynamic_rendering = .true,
@@ -1476,18 +1483,17 @@ pub const HelloTriangleApp = struct {
         return layers;
     }
 
-    fn isDeviceSuitable(self: *const Self, physical_device: vk.PhysicalDevice) !bool {
+    fn isDeviceSuitable(self: *const Self, physical_device: vk.PhysicalDevice) !struct { bool, bool } {
         const properties = self.instance.getPhysicalDeviceProperties(physical_device);
 
         var feature_chain = struct {
-            feature: vk.PhysicalDeviceFeatures2 = .{ .features = .{} },
-            vulkan_1_1: vk.PhysicalDeviceVulkan11Features = .{},
+            base: vk.PhysicalDeviceFeatures2 = .{ .features = .{} },
             vulkan_1_3: vk.PhysicalDeviceVulkan13Features = .{},
             extended_dynamic_state: vk.PhysicalDeviceExtendedDynamicStateFeaturesEXT = .{},
         }{};
         chain_structures(&feature_chain);
 
-        self.instance.getPhysicalDeviceFeatures2(physical_device, &feature_chain.feature);
+        self.instance.getPhysicalDeviceFeatures2(physical_device, &feature_chain.base);
         const queue_families = try self.instance.getPhysicalDeviceQueueFamilyPropertiesAlloc(physical_device, self.allocator);
         defer self.allocator.free(queue_families);
 
@@ -1540,17 +1546,23 @@ pub const HelloTriangleApp = struct {
             }
         }
 
-        const supports_required_features = feature_chain.vulkan_1_1.shader_draw_parameters == .true and feature_chain.vulkan_1_3.dynamic_rendering == .true and feature_chain.vulkan_1_3.synchronization_2 == .true and feature_chain.extended_dynamic_state.extended_dynamic_state == .true;
+        const supports_required_features = feature_chain.vulkan_1_3.dynamic_rendering == .true and
+            feature_chain.vulkan_1_3.synchronization_2 == .true and
+            feature_chain.extended_dynamic_state.extended_dynamic_state == .true;
         if (!supports_required_features) {
             std.log.debug("Device doesn't support the required features", .{});
             std.log.debug("Found features: {}", .{feature_chain});
         }
 
         if (supports_vulkan_1_4 and supports_graphics and supports_required_extensions and supports_required_features) {
-            return true;
+            if (feature_chain.base.features.sampler_anisotropy == .true) {
+                return .{ true, true };
+            } else {
+                return .{ true, false };
+            }
         }
 
-        return false;
+        return .{ false, false };
     }
 
     fn deinitWindow(self: *const Self) void {
@@ -1592,6 +1604,7 @@ pub const HelloTriangleApp = struct {
             ubo.deinit(self.device);
         }
 
+        self.device.destroySampler(self.texture_sampler, null);
         self.device.destroyImageView(self.texture_image_view, null);
         self.texture.deinit(self.device);
 
