@@ -1150,7 +1150,9 @@ pub const HelloTriangleApp = struct {
     fn recordCommandBuffer(self: *const Self, image_index: u32) !void {
         const command_buffer = self.command_buffers[self.frame_index];
 
-        try self.device.beginCommandBuffer(command_buffer, &.{});
+        try self.device.beginCommandBuffer(command_buffer, &vk.CommandBufferBeginInfo{
+            .flags = .{ .one_time_submit_bit = true },
+        });
 
         self.transitionImageLayout2(
             image_index,
@@ -1162,7 +1164,7 @@ pub const HelloTriangleApp = struct {
             .{ .color_attachment_output_bit = true },
         );
 
-        const clear_color = vk.ClearColorValue{ .float_32 = .{ 0, 0, 0, 1 } };
+        const clear_color = vk.ClearColorValue{ .float_32 = .{ 0, 0, 0, 0 } };
         const attachment_info = vk.RenderingAttachmentInfo{
             .image_view = self.swapchain_image_views[image_index],
             .image_layout = .color_attachment_optimal,
