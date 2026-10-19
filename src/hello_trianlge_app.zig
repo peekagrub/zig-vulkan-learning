@@ -1043,13 +1043,19 @@ pub const HelloTriangleApp = struct {
 
         try self.device.allocateDescriptorSets(&alloc_info, &self.descriptor_sets);
 
-        for (0..max_frames_in_flight) |i| {
+        const image_info = vk.DescriptorImageInfo{
+            .sampler = self.texture_sampler,
+            .image_view = self.texture_image_view,
+            .image_layout = .shader_read_only_optimal,
+        };
+
+        inline for (0..max_frames_in_flight) |i| {
             const buffer_info = vk.DescriptorBufferInfo{
                 .buffer = self.uniform_buffers[i].handle,
                 .offset = 0,
                 .range = @sizeOf(UniformBufferObject),
             };
-            const descriptor_write = vk.WriteDescriptorSet{
+            const descriptor_write = [2]vk.WriteDescriptorSet{ .{
                 .dst_set = self.descriptor_sets[i],
                 .dst_binding = 0,
                 .dst_array_element = 0,
@@ -1058,8 +1064,17 @@ pub const HelloTriangleApp = struct {
                 .p_buffer_info = &.{buffer_info},
                 .p_image_info = &.{},
                 .p_texel_buffer_view = &.{},
-            };
-            self.device.updateDescriptorSets(&.{descriptor_write}, null);
+            }, .{
+                .dst_set = self.descriptor_sets[i],
+                .dst_binding = 1,
+                .dst_array_element = 0,
+                .descriptor_count = 1,
+                .descriptor_type = .combined_image_sampler,
+                .p_buffer_info = &.{},
+                .p_image_info = &.{image_info},
+                .p_texel_buffer_view = &.{},
+            } };
+            self.device.updateDescriptorSets(&descriptor_write, null);
         }
     }
 
