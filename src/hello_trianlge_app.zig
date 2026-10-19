@@ -218,6 +218,7 @@ pub const HelloTriangleApp = struct {
     graphics_pipeline: vk.Pipeline = .null_handle,
 
     texture: Image = .{},
+    texture_image_view: vk.ImageView = .null_handle,
 
     draw_data: Buffer = .{},
 
@@ -344,6 +345,10 @@ pub const HelloTriangleApp = struct {
         errdefer self.device.destroyCommandPool(self.command_pool, null);
 
         try self.createTextureImage();
+        errdefer self.texture.deinit(self.device);
+
+        try self.createTextureImageView();
+        errdefer self.device.destroyImageView(self.texture_image_view, null);
 
         try self.createDataBuffers();
         errdefer {
@@ -577,6 +582,27 @@ pub const HelloTriangleApp = struct {
         self.swapchain_extent = extent;
     }
 
+    fn createImageView(self: *Self, image: vk.Image, format: vk.Format) !vk.ImageView {
+        return self.device.createImageView(&.{
+            .image = image,
+            .view_type = .@"2d",
+            .format = format,
+            .components = .{
+                .r = .identity,
+                .g = .identity,
+                .b = .identity,
+                .a = .identity,
+            },
+            .subresource_range = .{
+                .aspect_mask = .{ .color_bit = true },
+                .base_mip_level = 0,
+                .level_count = 1,
+                .base_array_layer = 0,
+                .layer_count = 1,
+            },
+        }, null);
+    }
+
     fn createImageViews(self: *Self) !void {
         self.swapchain_image_views = try self.allocator.alloc(vk.ImageView, self.swapchain_images.len);
         errdefer {
@@ -589,28 +615,10 @@ pub const HelloTriangleApp = struct {
         }
         @memset(self.swapchain_image_views, .null_handle);
 
-        var image_view_create_info = vk.ImageViewCreateInfo{
-            .view_type = .@"2d",
-            .format = self.swapchain_surface_format.format,
-            .subresource_range = .{
-                .aspect_mask = .{ .color_bit = true },
-                .base_mip_level = 0,
-                .level_count = 1,
-                .base_array_layer = 0,
-                .layer_count = 1,
-            },
-            .components = .{
-                .r = .identity,
-                .g = .identity,
-                .b = .identity,
-                .a = .identity,
-            },
-            .image = .null_handle,
-        };
+        const format = self.swapchain_surface_format.format;
 
         for (self.swapchain_images, 0..) |image, i| {
-            image_view_create_info.image = image;
-            self.swapchain_image_views[i] = try self.device.createImageView(&image_view_create_info, null);
+            self.swapchain_image_views[i] = try self.createImageView(image, format);
         }
     }
 
@@ -813,6 +821,32 @@ pub const HelloTriangleApp = struct {
         try self.transitionImageLayout(command_buffer, self.texture, .transfer_dst_optimal, .shader_read_only_optimal);
         const fence = try self.endSingleTimeCommand(command_buffer);
         self.awaitSingleTimeCommand(command_buffer, fence);
+    }
+
+    fn createTextureImageView(self: *Self) !void {
+        self.texture_image_view = try self.createImageView(self.texture.handle, .r8g8b8a8_srgb);
+    }
+
+    fn createTextureSampler(self: *Self) !void {
+        self.texture_sampler = try self.device.createSampler(&vk.SamplerCreateInfo{
+            .mag_filter = .linear,
+            .min_filter = .linear,
+            .address_mode_u = .repeat,
+            .address_mode_v = .repeat,
+            .address_mode_w = .repeat,
+            .anisotropy_enable = if (self.supports_anisotropy) .true else .false,
+            .max_anisotropy = if (self.supports_anisotropy) self.instance.getPhysicalDeviceProperties(
+                self.physical_device,
+            ).limits.max_sampler_anisotropy else 1,
+            .compare_enable = .false,
+            .compare_op = .never,
+            .mipmap_mode = .linear,
+            .mip_lod_bias = 0,
+            .min_lod = 0,
+            .max_lod = 0,
+            .border_color = .int_opaque_black,
+            .unnormalized_coordinates = .false,
+        }, null);
     }
 
     fn transitionImageLayout(
@@ -1558,6 +1592,7 @@ pub const HelloTriangleApp = struct {
             ubo.deinit(self.device);
         }
 
+        self.device.destroyImageView(self.texture_image_view, null);
         self.texture.deinit(self.device);
 
         self.device.destroyCommandPool(self.command_pool, null);
