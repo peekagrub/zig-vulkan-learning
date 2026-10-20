@@ -29,7 +29,7 @@ const Vertex = struct {
         .{
             .binding = 0,
             .location = 0,
-            .format = .r32g32_sfloat,
+            .format = .r32g32b32_sfloat,
             .offset = @offsetOf(@This(), "pos"),
         },
         .{
@@ -38,10 +38,17 @@ const Vertex = struct {
             .format = .r32g32b32_sfloat,
             .offset = @offsetOf(@This(), "color"),
         },
+        .{
+            .binding = 0,
+            .location = 2,
+            .format = .r32g32_sfloat,
+            .offset = @offsetOf(@This(), "tex_coord"),
+        },
     };
 
-    pos: @Vector(2, f32),
+    pos: @Vector(3, f32),
     color: @Vector(3, f32),
+    tex_coord: @Vector(2, f32),
 };
 
 const UniformBufferObject = extern struct {
@@ -51,20 +58,28 @@ const UniformBufferObject = extern struct {
 };
 
 const vertices = [_]Vertex{
-    .{ .pos = .{ -0.5, -0.5 }, .color = .{ 1, 0, 0 } },
-    .{ .pos = .{ 0.5, -0.5 }, .color = .{ 0, 1, 0 } },
-    .{ .pos = .{ 0.5, 0.5 }, .color = .{ 0, 0, 1 } },
-    .{ .pos = .{ -0.5, 0.5 }, .color = .{ 1, 1, 1 } },
+    .{ .pos = .{ -0.5, -0.5, 0 }, .color = .{ 1, 0, 0 }, .tex_coord = .{ 1, 0 } },
+    .{ .pos = .{ 0.5, -0.5, 0 }, .color = .{ 0, 1, 0 }, .tex_coord = .{ 0, 0 } },
+    .{ .pos = .{ 0.5, 0.5, 0 }, .color = .{ 0, 0, 1 }, .tex_coord = .{ 0, 1 } },
+    .{ .pos = .{ -0.5, 0.5, 0 }, .color = .{ 1, 1, 1 }, .tex_coord = .{ 1, 1 } },
+
+    .{ .pos = .{ -0.5, -0.5, -0.5 }, .color = .{ 1, 0, 0 }, .tex_coord = .{ 1, 0 } },
+    .{ .pos = .{ 0.5, -0.5, -0.5 }, .color = .{ 0, 1, 0 }, .tex_coord = .{ 0, 0 } },
+    .{ .pos = .{ 0.5, 0.5, -0.5 }, .color = .{ 0, 0, 1 }, .tex_coord = .{ 0, 1 } },
+    .{ .pos = .{ -0.5, 0.5, -0.5 }, .color = .{ 1, 1, 1 }, .tex_coord = .{ 1, 1 } },
 };
 
-const indices = [_]u16{ 0, 1, 2, 2, 3, 0 };
+const indices =
+    [_]u16{ 0, 1, 2, 2, 3, 0 } ++
+    [_]u16{ 4, 5, 6, 6, 7, 4 };
 
 const Buffer = struct {
-    size: u64 = 0,
+    size: vk.DeviceSize = 0,
     handle: vk.Buffer = .null_handle,
+    owns_memory: bool = false,
     memory: vk.DeviceMemory = .null_handle,
     data: ?*anyopaque = null,
-    mapped_size: u64 = 0,
+    mapped_size: vk.DeviceSize = 0,
 
     fn init(
         size: u64,
@@ -87,6 +102,26 @@ const Buffer = struct {
 
         try app.device.bindBufferMemory(buffer, memory, 0);
 
+        return .{ .size = size, .handle = buffer, .owns_memory = true, .memory = memory };
+    }
+
+    fn allocate(
+        size: u64,
+        usage: vk.BufferUsageFlags,
+        memory: vk.DeviceMemory,
+        offset: vk.DeviceSize,
+        app: *const HelloTriangleApp,
+    ) !@This() {
+        const buffer = try app.device.createBuffer(&vk.BufferCreateInfo{
+            .size = size,
+            .usage = usage,
+            .queue_family_index_count = 1,
+            .p_queue_family_indices = &.{app.graphics_queue_index},
+            .sharing_mode = .exclusive,
+        }, null);
+
+        try app.device.bindBufferMemory(buffer, memory, offset);
+
         return .{ .size = size, .handle = buffer, .memory = memory };
     }
 
@@ -94,7 +129,8 @@ const Buffer = struct {
         self.unmap(device);
 
         device.destroyBuffer(self.handle, null);
-        device.freeMemory(self.memory, null);
+        if (self.owns_memory)
+            device.freeMemory(self.memory, null);
     }
 
     fn fill(self: *Buffer, SourceType: type, source: []const SourceType) !void {
@@ -217,6 +253,9 @@ pub const HelloTriangleApp = struct {
     descriptor_set_layout: vk.DescriptorSetLayout = .null_handle,
     pipeline_layout: vk.PipelineLayout = .null_handle,
     graphics_pipeline: vk.Pipeline = .null_handle,
+
+    depth_image: Image = .{},
+    depth_image_view: vk.ImageView = .null_handle,
 
     texture: Image = .{},
     texture_image_view: vk.ImageView = .null_handle,
@@ -345,6 +384,12 @@ pub const HelloTriangleApp = struct {
 
         try self.createCommandPool();
         errdefer self.device.destroyCommandPool(self.command_pool, null);
+
+        try self.createDepthResources();
+        errdefer {
+            self.device.destroyImageView(self.depth_image_view, null);
+            self.depth_image.deinit(self.device);
+        }
 
         try self.createTextureImage();
         errdefer self.texture.deinit(self.device);
@@ -589,7 +634,7 @@ pub const HelloTriangleApp = struct {
         self.swapchain_extent = extent;
     }
 
-    fn createImageView(self: *Self, image: vk.Image, format: vk.Format) !vk.ImageView {
+    fn createImageView(self: *Self, image: vk.Image, format: vk.Format, aspect_flags: vk.ImageAspectFlags) !vk.ImageView {
         return self.device.createImageView(&.{
             .image = image,
             .view_type = .@"2d",
@@ -601,7 +646,7 @@ pub const HelloTriangleApp = struct {
                 .a = .identity,
             },
             .subresource_range = .{
-                .aspect_mask = .{ .color_bit = true },
+                .aspect_mask = aspect_flags,
                 .base_mip_level = 0,
                 .level_count = 1,
                 .base_array_layer = 0,
@@ -625,7 +670,7 @@ pub const HelloTriangleApp = struct {
         const format = self.swapchain_surface_format.format;
 
         for (self.swapchain_images, 0..) |image, i| {
-            self.swapchain_image_views[i] = try self.createImageView(image, format);
+            self.swapchain_image_views[i] = try self.createImageView(image, format, .{ .color_bit = true });
         }
     }
 
@@ -717,6 +762,34 @@ pub const HelloTriangleApp = struct {
             .alpha_to_one_enable = .false,
         };
 
+        const depth_stencil = vk.PipelineDepthStencilStateCreateInfo{
+            .depth_test_enable = .true,
+            .depth_write_enable = .true,
+            .depth_compare_op = .less,
+            .depth_bounds_test_enable = .false,
+            .stencil_test_enable = .false,
+            .front = .{
+                .fail_op = .zero,
+                .compare_mask = 0,
+                .compare_op = .never,
+                .depth_fail_op = .zero,
+                .pass_op = .zero,
+                .reference = 0,
+                .write_mask = 0,
+            },
+            .back = .{
+                .fail_op = .zero,
+                .compare_mask = 0,
+                .compare_op = .never,
+                .depth_fail_op = .zero,
+                .pass_op = .zero,
+                .reference = 0,
+                .write_mask = 0,
+            },
+            .min_depth_bounds = 0,
+            .max_depth_bounds = 0,
+        };
+
         const color_blend_attachment = vk.PipelineColorBlendAttachmentState{
             .blend_enable = .false,
             .src_color_blend_factor = .zero,
@@ -745,6 +818,8 @@ pub const HelloTriangleApp = struct {
         self.pipeline_layout = try self.device.createPipelineLayout(&pipeline_layout_info, null);
         errdefer self.device.destroyPipelineLayout(self.pipeline_layout, null);
 
+        const depth_format = try self.findDepthFormat();
+
         var pipeline_create_chain = .{
             .graphics_pipeline = vk.GraphicsPipelineCreateInfo{
                 .stage_count = 2,
@@ -754,6 +829,7 @@ pub const HelloTriangleApp = struct {
                 .p_viewport_state = &viewport_state,
                 .p_rasterization_state = &rasterizer,
                 .p_multisample_state = &multisampling,
+                .p_depth_stencil_state = &depth_stencil,
                 .p_color_blend_state = &color_blending,
                 .p_dynamic_state = &dynamic_state,
                 .layout = self.pipeline_layout,
@@ -765,7 +841,7 @@ pub const HelloTriangleApp = struct {
                 .view_mask = 0,
                 .color_attachment_count = 1,
                 .p_color_attachment_formats = &.{self.swapchain_surface_format.format},
-                .depth_attachment_format = .undefined,
+                .depth_attachment_format = depth_format,
                 .stencil_attachment_format = .undefined,
             },
         };
@@ -782,6 +858,59 @@ pub const HelloTriangleApp = struct {
         };
 
         self.command_pool = try self.device.createCommandPool(&pool_info, null);
+    }
+
+    fn createDepthResources(self: *Self) !void {
+        const format = try self.findDepthFormat();
+        const width = self.swapchain_extent.width;
+        const height = self.swapchain_extent.height;
+
+        self.depth_image = try Image.init(
+            width,
+            height,
+            1,
+            format,
+            .optimal,
+            .{ .depth_stencil_attachment_bit = true },
+            .{ .device_local_bit = true },
+            self,
+        );
+        errdefer self.depth_image.deinit(self.device);
+
+        self.depth_image_view = try self.createImageView(self.depth_image.handle, format, .{ .depth_bit = true });
+        errdefer self.device.destroyImageView(self.depth_image_view, null);
+    }
+
+    fn findDepthFormat(self: *const Self) !vk.Format {
+        return self.findSupportedFormat(&.{
+            .d32_sfloat, .d32_sfloat_s8_uint, .d24_unorm_s8_uint,
+        }, .optimal, .{ .depth_stencil_attachment_bit = true }) catch |err| {
+            std.log.err("No supported depth format", .{});
+            return err;
+        };
+    }
+
+    fn findSupportedFormat(
+        self: *const Self,
+        cannidates: []const vk.Format,
+        tiling: vk.ImageTiling,
+        features: vk.FormatFeatureFlags,
+    ) !vk.Format {
+        for (cannidates) |format| {
+            const props = self.instance.getPhysicalDeviceFormatProperties(self.physical_device, format);
+
+            const linear_features: vk.Flags = @bitCast(props.linear_tiling_features);
+            const optimal_features: vk.Flags = @bitCast(props.optimal_tiling_features);
+            const features_flags: vk.Flags = @bitCast(features);
+
+            if ((tiling == .linear and (linear_features & features_flags) == features_flags) or
+                tiling == .optimal and (optimal_features & features_flags) == features_flags)
+            {
+                return format;
+            }
+        } else {
+            return error.NoSupportedFormat;
+        }
     }
 
     fn createTextureImage(self: *Self) !void {
@@ -828,15 +957,15 @@ pub const HelloTriangleApp = struct {
         errdefer self.texture.deinit(self.device);
 
         const command_buffer = try self.beginSingleTimeCommand();
-        try self.transitionImageLayout(command_buffer, self.texture, .undefined, .transfer_dst_optimal);
+        try self.transitionTextureLayout(self.texture.handle, .undefined, .transfer_dst_optimal, command_buffer);
         self.copyBufferToImage(command_buffer, staging_buffer, self.texture, img_width, img_height);
-        try self.transitionImageLayout(command_buffer, self.texture, .transfer_dst_optimal, .shader_read_only_optimal);
+        try self.transitionTextureLayout(self.texture.handle, .transfer_dst_optimal, .shader_read_only_optimal, command_buffer);
         const fence = try self.endSingleTimeCommand(command_buffer);
         self.awaitSingleTimeCommand(command_buffer, fence);
     }
 
     fn createTextureImageView(self: *Self) !void {
-        self.texture_image_view = try self.createImageView(self.texture.handle, .r8g8b8a8_srgb);
+        self.texture_image_view = try self.createImageView(self.texture.handle, .r8g8b8a8_srgb, .{ .color_bit = true });
     }
 
     fn createTextureSampler(self: *Self) !void {
@@ -861,50 +990,44 @@ pub const HelloTriangleApp = struct {
         }, null);
     }
 
-    fn transitionImageLayout(
+    fn transitionTextureLayout(
         self: *const Self,
-        command_buffer: vk.CommandBuffer,
-        image: Image,
+        image: vk.Image,
         old_layout: vk.ImageLayout,
         new_layout: vk.ImageLayout,
+        command_buffer: vk.CommandBuffer,
     ) !void {
-        var barrier = vk.ImageMemoryBarrier{
-            .old_layout = old_layout,
-            .new_layout = new_layout,
-            .src_access_mask = .{},
-            .dst_access_mask = .{},
-            .src_queue_family_index = vk.QUEUE_FAMILY_IGNORED,
-            .dst_queue_family_index = vk.QUEUE_FAMILY_IGNORED,
-            .image = image.handle,
-            .subresource_range = .{
-                .aspect_mask = .{ .color_bit = true },
-                .level_count = 1,
-                .layer_count = 1,
-                .base_mip_level = 0,
-                .base_array_layer = 0,
-            },
+        const src_stage, const src_mask, const dest_stage, const dest_mask = blk: {
+            if (old_layout == .undefined and new_layout == .transfer_dst_optimal) {
+                break :blk .{
+                    vk.PipelineStageFlags2{ .top_of_pipe_bit = true },
+                    vk.AccessFlags2{},
+                    vk.PipelineStageFlags2{ .copy_bit = true },
+                    vk.AccessFlags2{ .transfer_write_bit = true },
+                };
+            } else if (old_layout == .transfer_dst_optimal and new_layout == .shader_read_only_optimal) {
+                break :blk .{
+                    vk.PipelineStageFlags2{ .copy_bit = true },
+                    vk.AccessFlags2{ .transfer_write_bit = true },
+                    vk.PipelineStageFlags2{ .fragment_shader_bit = true },
+                    vk.AccessFlags2{ .shader_read_bit = true },
+                };
+            } else {
+                return error.UnsupportedLayoutTransition;
+            }
         };
 
-        var source_stage: vk.PipelineStageFlags = undefined;
-        var destination_stage: vk.PipelineStageFlags = undefined;
-
-        if (old_layout == .undefined and new_layout == .transfer_dst_optimal) {
-            barrier.src_access_mask = .{};
-            barrier.dst_access_mask = .{ .transfer_write_bit = true };
-
-            source_stage = .{ .top_of_pipe_bit = true };
-            destination_stage = .{ .transfer_bit = true };
-        } else if (old_layout == .transfer_dst_optimal and new_layout == .shader_read_only_optimal) {
-            barrier.src_access_mask = .{ .transfer_write_bit = true };
-            barrier.dst_access_mask = .{ .shader_read_bit = true };
-
-            source_stage = .{ .transfer_bit = true };
-            destination_stage = .{ .fragment_shader_bit = true };
-        } else {
-            return error.UnsupportedLayoutTransition;
-        }
-
-        self.device.cmdPipelineBarrier(command_buffer, source_stage, destination_stage, .{}, null, null, &.{barrier});
+        self.transitionImageLayout(
+            image,
+            old_layout,
+            new_layout,
+            src_mask,
+            dest_mask,
+            src_stage,
+            dest_stage,
+            .{ .color_bit = true },
+            command_buffer,
+        );
     }
 
     fn createDataBuffers(self: *Self) !void {
@@ -949,7 +1072,7 @@ pub const HelloTriangleApp = struct {
     }
 
     fn createUniformBuffer(self: *Self) !void {
-        const size: u64 = @sizeOf(UniformBufferObject);
+        const size: vk.DeviceSize = @sizeOf(UniformBufferObject);
         errdefer {
             for (&self.uniform_buffers) |*ubo| {
                 if (ubo.handle != .null_handle) {
@@ -958,7 +1081,7 @@ pub const HelloTriangleApp = struct {
             }
         }
 
-        for (&self.uniform_buffers) |*ubo| {
+        inline for (&self.uniform_buffers) |*ubo| {
             ubo.* = try Buffer.init(size, .{ .uniform_buffer_bit = true }, .{ .host_visible_bit = true, .host_coherent_bit = true }, self);
             try ubo.map(0, size, .{}, self.device);
         }
@@ -1169,17 +1292,33 @@ pub const HelloTriangleApp = struct {
             .flags = .{ .one_time_submit_bit = true },
         });
 
-        self.transitionImageLayout2(
-            image_index,
+        self.transitionImageLayout(
+            self.swapchain_images[image_index],
             .undefined,
             .color_attachment_optimal,
             .{},
             .{ .color_attachment_write_bit = true },
             .{ .color_attachment_output_bit = true },
             .{ .color_attachment_output_bit = true },
+            .{ .color_bit = true },
+            command_buffer,
+        );
+
+        self.transitionImageLayout(
+            self.depth_image.handle,
+            .undefined,
+            .depth_attachment_optimal,
+            .{ .depth_stencil_attachment_write_bit = true },
+            .{ .depth_stencil_attachment_write_bit = true },
+            .{ .early_fragment_tests_bit = true, .late_fragment_tests_bit = true },
+            .{ .early_fragment_tests_bit = true, .late_fragment_tests_bit = true },
+            .{ .depth_bit = true },
+            command_buffer,
         );
 
         const clear_color = vk.ClearColorValue{ .float_32 = .{ 0, 0, 0, 0 } };
+        const clear_depth = vk.ClearDepthStencilValue{ .depth = 1, .stencil = 0 };
+
         const attachment_info = vk.RenderingAttachmentInfo{
             .image_view = self.swapchain_image_views[image_index],
             .image_layout = .color_attachment_optimal,
@@ -1190,11 +1329,22 @@ pub const HelloTriangleApp = struct {
             .resolve_image_layout = .undefined,
         };
 
+        const depth_attachment_info = vk.RenderingAttachmentInfo{
+            .image_view = self.depth_image_view,
+            .image_layout = .depth_attachment_optimal,
+            .load_op = .clear,
+            .store_op = .dont_care,
+            .clear_value = .{ .depth_stencil = clear_depth },
+            .resolve_mode = .{},
+            .resolve_image_layout = .undefined,
+        };
+
         const rendering_info = vk.RenderingInfo{
             .render_area = .{ .offset = .{ .x = 0, .y = 0 }, .extent = self.swapchain_extent },
             .layer_count = 1,
             .color_attachment_count = 1,
             .p_color_attachments = &.{attachment_info},
+            .p_depth_attachment = &depth_attachment_info,
             .view_mask = 0,
         };
 
@@ -1225,28 +1375,32 @@ pub const HelloTriangleApp = struct {
             self.device.cmdDrawIndexed(command_buffer, indices.len, 1, 0, 0, 0);
         }
 
-        self.transitionImageLayout2(
-            image_index,
+        self.transitionImageLayout(
+            self.swapchain_images[image_index],
             .color_attachment_optimal,
             .present_src_khr,
             .{ .color_attachment_write_bit = true },
             .{},
             .{ .color_attachment_output_bit = true },
             .{ .bottom_of_pipe_bit = true },
+            .{ .color_bit = true },
+            command_buffer,
         );
 
         try self.device.endCommandBuffer(command_buffer);
     }
 
-    fn transitionImageLayout2(
+    fn transitionImageLayout(
         self: *const Self,
-        image_index: u32,
+        image: vk.Image,
         old_layout: vk.ImageLayout,
         new_layout: vk.ImageLayout,
         src_access_mask: vk.AccessFlags2,
         dst_access_mask: vk.AccessFlags2,
         src_stage_mask: vk.PipelineStageFlags2,
         dst_stage_mask: vk.PipelineStageFlags2,
+        aspect_flags: vk.ImageAspectFlags,
+        command_buffer: vk.CommandBuffer,
     ) void {
         const barrier = vk.ImageMemoryBarrier2{
             .src_stage_mask = src_stage_mask,
@@ -1257,9 +1411,9 @@ pub const HelloTriangleApp = struct {
             .new_layout = new_layout,
             .src_queue_family_index = vk.QUEUE_FAMILY_IGNORED,
             .dst_queue_family_index = vk.QUEUE_FAMILY_IGNORED,
-            .image = self.swapchain_images[image_index],
+            .image = image,
             .subresource_range = .{
-                .aspect_mask = .{ .color_bit = true },
+                .aspect_mask = aspect_flags,
                 .base_mip_level = 0,
                 .level_count = 1,
                 .base_array_layer = 0,
@@ -1272,7 +1426,7 @@ pub const HelloTriangleApp = struct {
             .p_image_memory_barriers = &.{barrier},
         };
 
-        self.device.cmdPipelineBarrier2(self.command_buffers[self.frame_index], &dependency_info);
+        self.device.cmdPipelineBarrier2(command_buffer, &dependency_info);
     }
 
     fn drawFrame(self: *Self) !void {
@@ -1632,6 +1786,9 @@ pub const HelloTriangleApp = struct {
         self.device.destroySampler(self.texture_sampler, null);
         self.device.destroyImageView(self.texture_image_view, null);
         self.texture.deinit(self.device);
+
+        self.device.destroyImageView(self.depth_image_view, null);
+        self.depth_image.deinit(self.device);
 
         self.device.destroyCommandPool(self.command_pool, null);
 
