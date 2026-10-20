@@ -6,6 +6,7 @@ const vk = @import("vulkan");
 const glm = @import("glm").as(f32, .Vulkan);
 const glfw = @import("glfw");
 const stbi = @import("stb_image");
+const obj = @import("obj");
 
 const util = @import("util.zig");
 
@@ -16,9 +17,20 @@ const chain_structures = util.chain_structures;
 
 const use_validation: bool = builtin.mode == .Debug;
 const use_custom_proc: bool = builtin.os.tag == .linux;
+
+const model_path: [:0]const u8 = "models/viking_room.obj";
+const texture_path: [:0]const u8 = "textures/viking_room.png";
 const max_frames_in_flight: comptime_int = 2;
 
+const Index = u32;
 const Vertex = struct {
+    pos: float3,
+    color: float3,
+    tex_coord: float2,
+
+    const float2 = struct { f32, f32 };
+    const float3 = struct { f32, f32, f32 };
+
     const binding_description = vk.VertexInputBindingDescription{
         .binding = 0,
         .stride = @sizeOf(@This()),
@@ -45,10 +57,6 @@ const Vertex = struct {
             .offset = @offsetOf(@This(), "tex_coord"),
         },
     };
-
-    pos: @Vector(3, f32),
-    color: @Vector(3, f32),
-    tex_coord: @Vector(2, f32),
 };
 
 const UniformBufferObject = extern struct {
@@ -56,22 +64,6 @@ const UniformBufferObject = extern struct {
     view: glm.Mat4 align(16),
     proj: glm.Mat4 align(16),
 };
-
-const vertices = [_]Vertex{
-    .{ .pos = .{ -0.5, -0.5, 0 }, .color = .{ 1, 0, 0 }, .tex_coord = .{ 1, 0 } },
-    .{ .pos = .{ 0.5, -0.5, 0 }, .color = .{ 0, 1, 0 }, .tex_coord = .{ 0, 0 } },
-    .{ .pos = .{ 0.5, 0.5, 0 }, .color = .{ 0, 0, 1 }, .tex_coord = .{ 0, 1 } },
-    .{ .pos = .{ -0.5, 0.5, 0 }, .color = .{ 1, 1, 1 }, .tex_coord = .{ 1, 1 } },
-
-    .{ .pos = .{ -0.5, -0.5, -0.5 }, .color = .{ 1, 0, 0 }, .tex_coord = .{ 1, 0 } },
-    .{ .pos = .{ 0.5, -0.5, -0.5 }, .color = .{ 0, 1, 0 }, .tex_coord = .{ 0, 0 } },
-    .{ .pos = .{ 0.5, 0.5, -0.5 }, .color = .{ 0, 0, 1 }, .tex_coord = .{ 0, 1 } },
-    .{ .pos = .{ -0.5, 0.5, -0.5 }, .color = .{ 1, 1, 1 }, .tex_coord = .{ 1, 1 } },
-};
-
-const indices =
-    [_]u16{ 0, 1, 2, 2, 3, 0 } ++
-    [_]u16{ 4, 5, 6, 6, 7, 4 };
 
 const Buffer = struct {
     size: vk.DeviceSize = 0,
@@ -261,7 +253,10 @@ pub const HelloTriangleApp = struct {
     texture_image_view: vk.ImageView = .null_handle,
     texture_sampler: vk.Sampler = .null_handle,
 
-    draw_data: Buffer = .{},
+    vertex_count: u32 = 0,
+    index_count: u32 = 0,
+    vertex_buffer: Buffer = .{},
+    index_buffer: Buffer = .{},
 
     uniform_buffers: [max_frames_in_flight]Buffer = [1]Buffer{.{}} ** max_frames_in_flight,
 
@@ -403,9 +398,16 @@ pub const HelloTriangleApp = struct {
         try self.createTextureSampler();
         errdefer self.device.destroySampler(self.texture_sampler, null);
 
-        try self.createDataBuffers();
+        var vertices, var indices = try self.loadModel();
+        defer {
+            vertices.deinit(self.allocator);
+            indices.deinit(self.allocator);
+        }
+
+        try self.createDataBuffers(vertices.items, indices.items);
         errdefer {
-            self.draw_data.deinit(self.device);
+            self.index_buffer.deinit(self.device);
+            self.vertex_buffer.deinit(self.device);
             for (&self.uniform_buffers) |*ubo| {
                 ubo.deinit(self.device);
             }
@@ -752,7 +754,7 @@ pub const HelloTriangleApp = struct {
             .depth_clamp_enable = .false,
             .rasterizer_discard_enable = .false,
             .polygon_mode = .fill,
-            .cull_mode = .{ .back_bit = false },
+            .cull_mode = .{ .back_bit = true },
             .front_face = .counter_clockwise,
             .depth_bias_enable = .false,
             .depth_bias_constant_factor = 0,
@@ -925,7 +927,7 @@ pub const HelloTriangleApp = struct {
         var tex_height: c_int = undefined;
         var tex_channels: c_int = undefined;
 
-        const pixels: ?[*]stbi.stbi_uc = stbi.stbi_load("textures/texture.jpg", &tex_width, &tex_height, &tex_channels, stbi.STBI_rgb_alpha);
+        const pixels: ?[*]stbi.stbi_uc = stbi.stbi_load(texture_path, &tex_width, &tex_height, &tex_channels, stbi.STBI_rgb_alpha);
         defer (stbi.stbi_image_free(pixels));
         if (pixels == null) {
             return error.ImageLoadFailed;
@@ -1037,10 +1039,70 @@ pub const HelloTriangleApp = struct {
         );
     }
 
-    fn createDataBuffers(self: *Self) !void {
-        const vertices_size: u64 = @sizeOf(@TypeOf(vertices));
-        const indices_size: u64 = @sizeOf(@TypeOf(indices));
+    fn loadModel(self: *Self) !struct { std.ArrayListUnmanaged(Vertex), std.ArrayListUnmanaged(Index) } {
+        const model_file = try Io.Dir.openFile(Io.Dir.cwd(), self.io, model_path, .{ .mode = .read_only, .allow_directory = false });
+        defer model_file.close(self.io);
+
+        const model_file_stat = try model_file.stat(self.io);
+
+        var model_mmap = try model_file.createMemoryMap(self.io, .{
+            .len = model_file_stat.size,
+            .protection = .{ .read = true, .write = false },
+        });
+        defer model_mmap.destroy(self.io);
+
+        try model_mmap.read(self.io);
+
+        var model = try obj.parseObj(self.allocator, model_mmap.memory);
+        defer model.deinit(self.allocator);
+
+        var unique_vertices = std.ArrayHashMapUnmanaged(Vertex, Index, HashVertexContex, true).empty;
+        defer unique_vertices.deinit(self.allocator);
+
+        try unique_vertices.ensureTotalCapacity(self.allocator, model.vertices.len >> 2);
+
+        var indices = std.ArrayListUnmanaged(Index).empty;
+        errdefer indices.deinit(self.allocator);
+
+        for (model.meshes) |mesh| {
+            for (mesh.indices) |index| {
+                const vertex = Vertex{
+                    .pos = .{
+                        model.vertices[3 * index.vertex.? + 0],
+                        model.vertices[3 * index.vertex.? + 1],
+                        model.vertices[3 * index.vertex.? + 2],
+                    },
+                    .tex_coord = .{
+                        model.tex_coords[2 * index.tex_coord.? + 0],
+                        model.tex_coords[2 * index.tex_coord.? + 1],
+                    },
+                    .color = .{ 1, 1, 1 },
+                };
+
+                const indices_size: u32 = @intCast(unique_vertices.count());
+                const result = unique_vertices.getOrPutAssumeCapacity(vertex);
+                if (!result.found_existing) {
+                    result.value_ptr.* = indices_size;
+                }
+                try indices.append(self.allocator, result.value_ptr.*);
+            }
+        }
+
+        var vertices = std.ArrayListUnmanaged(Vertex).empty;
+        errdefer vertices.deinit(self.allocator);
+
+        try vertices.appendSlice(self.allocator, unique_vertices.keys());
+
+        return .{ vertices, indices };
+    }
+
+    fn createDataBuffers(self: *Self, vertices: []const Vertex, indices: []const Index) !void {
+        const vertices_size: u64 = @sizeOf(Vertex) * vertices.len;
+        const indices_size: u64 = @sizeOf(Index) * indices.len;
         const buffer_size = vertices_size + indices_size;
+
+        std.log.debug("creating vertex buffer of size {} for {} vertices", .{ vertices_size, vertices.len });
+        std.log.debug("creating index buffer of size {} for {} indices", .{ indices_size, indices.len });
 
         var staging_buffer = try Buffer.init(
             buffer_size,
@@ -1054,26 +1116,63 @@ pub const HelloTriangleApp = struct {
             try staging_buffer.map(0, vertices_size, .{}, self.device);
             defer staging_buffer.unmap(self.device);
 
-            try staging_buffer.fill(Vertex, &vertices);
+            try staging_buffer.fill(Vertex, vertices);
         }
 
         {
             try staging_buffer.map(vertices_size, indices_size, .{}, self.device);
             defer staging_buffer.unmap(self.device);
 
-            try staging_buffer.fill(u16, &indices);
+            try staging_buffer.fill(Index, indices);
         }
 
-        self.draw_data = try Buffer.init(
-            buffer_size,
-            .{ .vertex_buffer_bit = true, .index_buffer_bit = true, .transfer_dst_bit = true },
-            .{ .device_local_bit = true },
-            self,
-        );
-        errdefer self.draw_data.deinit(self.device);
+        const mesh_memory = blk: {
+            var temp_buffer = try Buffer.init(
+                buffer_size,
+                .{ .vertex_buffer_bit = true, .index_buffer_bit = true, .transfer_dst_bit = true },
+                .{ .device_local_bit = true },
+                self,
+            );
+            defer {
+                temp_buffer.owns_memory = false;
+                temp_buffer.deinit(self.device);
+            }
 
-        const fence, const copy_command_buffer = try self.copyBuffer(staging_buffer, self.draw_data);
-        defer self.awaitSingleTimeCommand(copy_command_buffer, fence);
+            break :blk temp_buffer.memory;
+        };
+
+        self.vertex_buffer = try .allocate(vertices_size, .{
+            .vertex_buffer_bit = true,
+            .transfer_dst_bit = true,
+        }, mesh_memory, 0, self);
+        self.vertex_buffer.owns_memory = true;
+        errdefer self.vertex_buffer.deinit(self.device);
+
+        const command_buffer = try self.beginSingleTimeCommand();
+
+        self.device.cmdCopyBuffer(command_buffer, staging_buffer.handle, self.vertex_buffer.handle, &.{.{
+            .src_offset = 0,
+            .dst_offset = 0,
+            .size = vertices_size,
+        }});
+
+        self.index_buffer = try .allocate(indices_size, .{
+            .index_buffer_bit = true,
+            .transfer_dst_bit = true,
+        }, mesh_memory, vertices_size, self);
+        errdefer self.index_buffer.deinit(self.device);
+
+        self.device.cmdCopyBuffer(command_buffer, staging_buffer.handle, self.index_buffer.handle, &.{.{
+            .src_offset = vertices_size,
+            .dst_offset = 0,
+            .size = indices_size,
+        }});
+
+        const fence = try self.endSingleTimeCommand(command_buffer);
+        defer self.awaitSingleTimeCommand(command_buffer, fence);
+
+        self.vertex_count = @intCast(vertices.len);
+        self.index_count = @intCast(indices.len);
 
         try self.createUniformBuffer();
     }
@@ -1094,17 +1193,22 @@ pub const HelloTriangleApp = struct {
         }
     }
 
-    fn copyBuffer(self: *const Self, src: Buffer, dest: Buffer) !struct { vk.Fence, vk.CommandBuffer } {
-        if (src.size != dest.size) {
-            return error.MismatchedBufferSize;
-        }
-        const copy_command_buffer = try self.beginSingleTimeCommand();
+    fn copyBuffer(self: *const Self, src: Buffer, dst: Buffer) !struct { vk.Fence, vk.CommandBuffer } {
+        return self.copyBufferOffset(src, 0, dst, 0);
+    }
 
-        self.device.cmdCopyBuffer(copy_command_buffer, src.handle, dest.handle, &.{.{ .src_offset = 0, .dst_offset = 0, .size = src.size }});
+    fn copyBufferOffset(self: *const Self, src: Buffer, src_offset: vk.DeviceSize, dst: Buffer, dst_offset: vk.DeviceSize) !struct { vk.Fence, vk.CommandBuffer } {
+        const command_buffer = try self.beginSingleTimeCommand();
 
-        const submit_fence = try self.endSingleTimeCommand(copy_command_buffer);
+        self.device.cmdCopyBuffer(command_buffer, src.handle, dst.handle, &.{.{
+            .src_offset = src_offset,
+            .dst_offset = dst_offset,
+            .size = src.size,
+        }});
 
-        return .{ submit_fence, copy_command_buffer };
+        const submit_fence = try self.endSingleTimeCommand(command_buffer);
+
+        return .{ submit_fence, command_buffer };
     }
 
     fn copyBufferToImage(self: *const Self, command_buffer: vk.CommandBuffer, buffer: Buffer, image: Image, width: u32, height: u32) void {
@@ -1361,10 +1465,17 @@ pub const HelloTriangleApp = struct {
 
             self.device.cmdBindPipeline(command_buffer, .graphics, self.graphics_pipeline);
 
-            self.device.cmdBindVertexBuffers(command_buffer, 0, &.{self.draw_data.handle}, &.{0});
-            self.device.cmdBindIndexBuffer(command_buffer, self.draw_data.handle, @sizeOf(@TypeOf(vertices)), .uint16);
+            self.device.cmdBindVertexBuffers(command_buffer, 0, &.{self.vertex_buffer.handle}, &.{0});
+            self.device.cmdBindIndexBuffer(command_buffer, self.index_buffer.handle, 0, .uint32);
 
-            self.device.cmdBindDescriptorSets(command_buffer, .graphics, self.pipeline_layout, 0, &.{self.descriptor_sets[self.frame_index]}, null);
+            self.device.cmdBindDescriptorSets(
+                command_buffer,
+                .graphics,
+                self.pipeline_layout,
+                0,
+                &.{self.descriptor_sets[self.frame_index]},
+                null,
+            );
 
             self.device.cmdSetViewport(command_buffer, 0, &.{.{
                 .x = 0,
@@ -1379,7 +1490,7 @@ pub const HelloTriangleApp = struct {
                 .extent = self.swapchain_extent,
             }});
 
-            self.device.cmdDrawIndexed(command_buffer, indices.len, 1, 0, 0, 0);
+            self.device.cmdDrawIndexed(command_buffer, self.index_count, 1, 0, 0, 0);
         }
 
         self.transitionImageLayout(
@@ -1796,7 +1907,8 @@ pub const HelloTriangleApp = struct {
 
         self.device.destroyDescriptorPool(self.descriptor_pool, null);
 
-        self.draw_data.deinit(self.device);
+        self.index_buffer.deinit(self.device);
+        self.vertex_buffer.deinit(self.device);
         for (&self.uniform_buffers) |*ubo| {
             ubo.deinit(self.device);
         }
@@ -1832,6 +1944,47 @@ pub const HelloTriangleApp = struct {
         if (use_custom_proc) {
             vk_loader.deinit();
         }
+    }
+};
+
+const HashVertexContex = struct {
+    const Context = @This();
+    const VertexInt = struct {
+        pos: int3,
+        color: int3,
+        tex_coord: int2,
+
+        const int2 = struct { u32, u32 };
+        const int3 = struct { u32, u32, u32 };
+    };
+
+    pub fn hash(_: Context, key: Vertex) u32 {
+        var hasher = std.hash.Wyhash.init(0);
+
+        const int_key = VertexInt{
+            .pos = .{
+                @bitCast(key.pos.@"0"),
+                @bitCast(key.pos.@"1"),
+                @bitCast(key.pos.@"2"),
+            },
+            .color = .{
+                @bitCast(key.color.@"0"),
+                @bitCast(key.color.@"1"),
+                @bitCast(key.color.@"2"),
+            },
+            .tex_coord = .{
+                @bitCast(key.tex_coord.@"0"),
+                @bitCast(key.tex_coord.@"1"),
+            },
+        };
+
+        std.hash.autoHash(&hasher, int_key);
+
+        return @truncate(hasher.final());
+    }
+
+    pub fn eql(_: Context, a: Vertex, b: Vertex, _: usize) bool {
+        return std.meta.eql(a, b);
     }
 };
 
@@ -1900,9 +2053,9 @@ fn debugUtilsMessengerCallback(
     if (callback_data) |data| {
         if (data.object_count != 0 and data.p_objects != null) {
             const objects = data.p_objects.?[0..data.object_count];
-            for (objects) |obj| {
-                const name = if (obj.p_object_name) |ptr| std.mem.span(ptr) else "Unnamed";
-                std.debug.print("    | {s} 0x{x} {s}\n", .{ @tagName(obj.object_type), obj.object_handle, name });
+            for (objects) |objc| {
+                const name = if (objc.p_object_name) |ptr| std.mem.span(ptr) else "Unnamed";
+                std.debug.print("    | {s} 0x{x} {s}\n", .{ @tagName(objc.object_type), objc.object_handle, name });
             }
         }
     }

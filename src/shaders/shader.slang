@@ -31,5 +31,5 @@ Sampler2D texture;
 
 [shader("fragment")]
 float4 fragMain(VSOutput vertIn) : SV_Target {
-  return float4(vertIn.color * texture.Sample(vertIn.texCoord * 3.4).rgb, 1);
+  return texture.Sample(vertIn.texCoord);
 }
