@@ -216,7 +216,7 @@ const Image = struct {
         return .{ .width = width, .height = height, .depth = depth, .handle = image, .memory = memory };
     }
 
-    fn deinit(self: *Image, device: vk.DeviceProxy) void {
+    fn deinit(self: *const Image, device: vk.DeviceProxy) void {
         device.destroyImage(self.handle, null);
         device.freeMemory(self.memory, null);
     }
@@ -300,6 +300,9 @@ pub const HelloTriangleApp = struct {
         while (!self.window.shouldClose()) {
             glfw.pollEvents();
             try self.drawFrame();
+            if (self.framebuffer_resized) {
+                try self.recreateSwapchain();
+            }
         }
     }
 
@@ -359,7 +362,7 @@ pub const HelloTriangleApp = struct {
             self.allocator.destroy(self.device.wrapper);
         }
 
-        try self.createSwapchain();
+        _ = try self.createSwapchain();
         errdefer {
             self.allocator.free(self.swapchain_images);
             self.device.destroySwapchainKHR(self.swapchain, null);
@@ -595,7 +598,9 @@ pub const HelloTriangleApp = struct {
         self.graphics_queue = .init(graphics_queue, self.device.wrapper);
     }
 
-    fn createSwapchain(self: *Self) !void {
+    fn createSwapchain(self: *Self) !vk.SwapchainKHR {
+        const old_swapchain = self.swapchain;
+
         const surface_capabilities = try self.instance.getPhysicalDeviceSurfaceCapabilitiesKHR(self.physical_device, self.surface);
         const extent = self.chooswSwapExtent(surface_capabilities);
         const min_image_count = chooseSwapMinImageCount(surface_capabilities);
@@ -621,7 +626,7 @@ pub const HelloTriangleApp = struct {
             .composite_alpha = .{ .opaque_bit_khr = true },
             .present_mode = present_mode,
             .clipped = .true,
-            .old_swapchain = self.swapchain,
+            .old_swapchain = old_swapchain,
         };
 
         self.swapchain = try self.device.createSwapchainKHR(&swapchain_create_info, null);
@@ -632,6 +637,8 @@ pub const HelloTriangleApp = struct {
 
         self.swapchain_surface_format = surface_format;
         self.swapchain_extent = extent;
+
+        return old_swapchain;
     }
 
     fn createImageView(self: *Self, image: vk.Image, format: vk.Format, aspect_flags: vk.ImageAspectFlags) !vk.ImageView {
@@ -1479,8 +1486,8 @@ pub const HelloTriangleApp = struct {
                 return err;
             }
         };
-        if (result == .suboptimal_khr or self.framebuffer_resized) {
-            try self.recreateSwapchain();
+        if (result == .suboptimal_khr) {
+            self.framebuffer_resized = true;
         }
     }
 
@@ -1505,13 +1512,17 @@ pub const HelloTriangleApp = struct {
     }
 
     fn recreateSwapchain(self: *Self) !void {
-        std.log.info("Recreating swapchain", .{});
         defer self.framebuffer_resized = false;
 
-        self.deinitSwapchain();
+        try self.graphics_queue.waitIdle();
 
-        try self.createSwapchain();
+        self.deinitSwapchain(true);
+        self.deinitDepthResources();
+
+        const old_swapchain = try self.createSwapchain();
+        self.device.destroySwapchainKHR(old_swapchain, null);
         try self.createImageViews();
+        try self.createDepthResources();
     }
 
     fn createShaderModule(self: *const Self, code: []const u8) !vk.ShaderModule {
@@ -1750,14 +1761,21 @@ pub const HelloTriangleApp = struct {
         glfw.terminate();
     }
 
-    fn deinitSwapchain(self: *const Self) void {
+    fn deinitDepthResources(self: *const Self) void {
+        self.device.destroyImageView(self.depth_image_view, null);
+        self.depth_image.deinit(self.device);
+    }
+
+    fn deinitSwapchain(self: *const Self, recreate: bool) void {
         for (self.swapchain_image_views) |image_view| {
             self.device.destroyImageView(image_view, null);
         }
         self.allocator.free(self.swapchain_image_views);
 
         self.allocator.free(self.swapchain_images);
-        self.device.destroySwapchainKHR(self.swapchain, null);
+        if (!recreate) {
+            self.device.destroySwapchainKHR(self.swapchain, null);
+        }
     }
 
     fn deinitVulkan(self: *Self) void {
@@ -1797,7 +1815,7 @@ pub const HelloTriangleApp = struct {
 
         self.device.destroyDescriptorSetLayout(self.descriptor_set_layout, null);
 
-        self.deinitSwapchain();
+        self.deinitSwapchain(false);
 
         self.device.destroyDevice(null);
         self.allocator.destroy(self.device.wrapper);
