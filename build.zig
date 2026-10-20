@@ -21,19 +21,20 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
-    const stb_image_impl = b.addLibrary(.{
+    const c_dep_impl = b.addLibrary(.{
         .root_module = b.createModule(.{
             .link_libc = true,
             .target = target,
             .optimize = optimize,
         }),
-        .name = "stb_image",
+        .name = "c_deps_impl",
     });
-    stb_image_impl.root_module.addCSourceFile(.{ .file = b.addWriteFiles().add("stb_image.c",
+
+    c_dep_impl.root_module.addCSourceFile(.{ .file = b.addWriteFiles().add("stb_image.c",
         \\#define STB_IMAGE_IMPLEMENTATION
         \\#include "stb_image.h"
     ) });
-    stb_image_impl.root_module.addIncludePath(b.dependency("stb", .{}).path(""));
+    c_dep_impl.root_module.addIncludePath(b.dependency("stb", .{}).path(""));
 
     const exe = b.addExecutable(.{
         .name = "zig_vulkan_learning",
@@ -41,17 +42,21 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{
-                .{
-                    .name = "stb_image",
-                    .module = stb_image_header.mod,
-                },
-            },
+            .imports = &.{.{
+                .name = "stb_image",
+                .module = stb_image_header.mod,
+            }},
         }),
     });
 
     exe.root_module.addOptions("build_options", build_options);
-    exe.root_module.linkLibrary(stb_image_impl);
+    exe.root_module.linkLibrary(c_dep_impl);
+
+    const zig_obj = b.dependency("obj", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    exe.root_module.addImport("obj", zig_obj.module("obj"));
 
     const zig_glm = b.dependency("zig_glm", .{
         .target = target,
@@ -86,7 +91,7 @@ pub fn build(b: *std.Build) void {
 
     // zig shader currently doesn't compile to valid SPIR-V
     compileShaders(b, use_zig_shaders, zig_glm.module("zig_glm"));
-    copyTextures(b);
+    copyAssets(b);
 
     b.installArtifact(exe);
 
@@ -147,12 +152,28 @@ fn compileShaders(b: *std.Build, use_zig_shaders: bool, glm: *std.Build.Module) 
     b.getInstallStep().dependOn(&shader_install.step);
 }
 
+fn copyAssets(b: *std.Build) void {
+    copyTextures(b);
+    copyModels(b);
+}
+
 fn copyTextures(b: *std.Build) void {
     const install = b.getInstallStep();
     const install_textures = b.addInstallDirectory(.{
         .source_dir = b.path("src/textures"),
         .install_dir = .{ .bin = {} },
         .install_subdir = "textures",
+    });
+
+    install.dependOn(&install_textures.step);
+}
+
+fn copyModels(b: *std.Build) void {
+    const install = b.getInstallStep();
+    const install_textures = b.addInstallDirectory(.{
+        .source_dir = b.path("src/models"),
+        .install_dir = .{ .bin = {} },
+        .install_subdir = "models",
     });
 
     install.dependOn(&install_textures.step);
