@@ -97,11 +97,37 @@ const Buffer = struct {
         return .{ .size = size, .handle = buffer, .owns_memory = true, .memory = memory };
     }
 
+    fn initBackingBuffer(
+        size: u64,
+        usage: vk.BufferUsageFlags,
+        properties: vk.MemoryPropertyFlags,
+        map_memory: bool,
+        app: *const HelloTriangleApp,
+    ) !struct { vk.DeviceMemory, ?[*]u8 } {
+        const buffer = try app.device.createBuffer(&vk.BufferCreateInfo{
+            .size = size,
+            .usage = usage,
+            .queue_family_index_count = 1,
+            .p_queue_family_indices = &.{app.graphics_queue_index},
+            .sharing_mode = .exclusive,
+        }, null);
+        defer app.device.destroyBuffer(buffer, null);
+
+        const mem_requirments = app.device.getBufferMemoryRequirements(buffer);
+
+        const memory = try app.allocate(mem_requirments, properties);
+
+        const data = if (map_memory) try app.device.mapMemory(memory, 0, size, .{}) else null;
+
+        return .{ memory, @ptrCast(data) };
+    }
+
     fn allocate(
         size: u64,
         usage: vk.BufferUsageFlags,
         memory: vk.DeviceMemory,
         offset: vk.DeviceSize,
+        data_ptr: ?*anyopaque,
         app: *const HelloTriangleApp,
     ) !@This() {
         const buffer = try app.device.createBuffer(&vk.BufferCreateInfo{
@@ -114,18 +140,18 @@ const Buffer = struct {
 
         try app.device.bindBufferMemory(buffer, memory, offset);
 
-        return .{ .size = size, .handle = buffer, .memory = memory };
+        return .{ .size = size, .handle = buffer, .memory = memory, .data = data_ptr, .mapped_size = if (data_ptr != null) size else 0 };
     }
 
     fn deinit(self: *Buffer, device: vk.DeviceProxy) void {
-        self.unmap(device);
-
         device.destroyBuffer(self.handle, null);
-        if (self.owns_memory)
+        if (self.owns_memory) {
+            self.unmap(device);
             device.freeMemory(self.memory, null);
+        }
     }
 
-    fn fill(self: *Buffer, SourceType: type, source: []const SourceType) !void {
+    fn copyTo(self: *Buffer, SourceType: type, source: []const SourceType) !void {
         if (self.data) |data| {
             if (self.mapped_size < @sizeOf(SourceType) * source.len) {
                 return error.InsufficientMappedMemory;
@@ -138,20 +164,22 @@ const Buffer = struct {
         }
     }
 
-    fn copy(self: *Buffer, DestType: type, dest: []DestType) !void {
+    fn copyFrom(self: *Buffer, DestType: type, dest: []DestType) !void {
         if (self.data) |data| {
             if (self.mapped_size > @sizeOf(DestType) * dest.len) {
                 return error.InsufficientMappedMemory;
             }
 
             const source: [*]DestType = @ptrCast(@alignCast(data));
-            std.mem.copyForwards(Vertex, dest, source[0..(@sizeOf(DestType) / self.mapped_size)]);
+            @memcpy(dest, source);
         } else {
             return error.NoMappedMemory;
         }
     }
 
     fn map(self: *Buffer, offset: u64, size: u64, flags: vk.MemoryMapFlags, device: vk.DeviceProxy) !void {
+        std.debug.assert(self.owns_memory);
+
         if (self.data != null) {
             return error.IsStillMapped;
         }
@@ -160,6 +188,8 @@ const Buffer = struct {
     }
 
     fn unmap(self: *Buffer, device: vk.DeviceProxy) void {
+        std.debug.assert(self.owns_memory);
+
         if (self.data != null) {
             device.unmapMemory(self.memory);
             self.data = null;
@@ -233,6 +263,8 @@ pub const HelloTriangleApp = struct {
     physical_device: vk.PhysicalDevice = .null_handle,
     device: vk.DeviceProxy = undefined,
 
+    staging_buffer: Buffer = .{},
+
     graphics_queue_index: u32 = std.math.maxInt(u32),
     graphics_queue: vk.QueueProxy = undefined,
 
@@ -255,9 +287,11 @@ pub const HelloTriangleApp = struct {
 
     vertex_count: u32 = 0,
     index_count: u32 = 0,
+    mesh_memory: vk.DeviceMemory = .null_handle,
     vertex_buffer: Buffer = .{},
     index_buffer: Buffer = .{},
 
+    uniform_buffer_memory: vk.DeviceMemory = .null_handle,
     uniform_buffers: [max_frames_in_flight]Buffer = [1]Buffer{.{}} ** max_frames_in_flight,
 
     descriptor_pool: vk.DescriptorPool = .null_handle,
@@ -390,7 +424,10 @@ pub const HelloTriangleApp = struct {
         }
 
         try self.createTextureImage();
-        errdefer self.texture.deinit(self.device);
+        errdefer {
+            self.staging_buffer.deinit(self.device);
+            self.texture.deinit(self.device);
+        }
 
         try self.createTextureImageView();
         errdefer self.device.destroyImageView(self.texture_image_view, null);
@@ -408,9 +445,11 @@ pub const HelloTriangleApp = struct {
         errdefer {
             self.index_buffer.deinit(self.device);
             self.vertex_buffer.deinit(self.device);
+            self.device.freeMemory(self.mesh_memory, null);
             for (&self.uniform_buffers) |*ubo| {
                 ubo.deinit(self.device);
             }
+            self.device.freeMemory(self.uniform_buffer_memory, null);
         }
 
         try self.createDescriptorPool();
@@ -938,19 +977,18 @@ pub const HelloTriangleApp = struct {
 
         const image_size: vk.DeviceSize = img_width * img_height * stbi.STBI_rgb_alpha;
 
-        var staging_buffer = try Buffer.init(
+        self.staging_buffer = try Buffer.init(
             image_size,
             .{ .transfer_src_bit = true },
             .{ .host_visible_bit = true, .host_coherent_bit = true },
             self,
         );
-        defer staging_buffer.deinit(self.device);
 
         {
-            try staging_buffer.map(0, image_size, .{}, self.device);
-            defer staging_buffer.unmap(self.device);
+            try self.staging_buffer.map(0, image_size, .{}, self.device);
+            defer self.staging_buffer.unmap(self.device);
 
-            try staging_buffer.fill(stbi.stbi_uc, @ptrCast(pixels.?[0..image_size]));
+            try self.staging_buffer.copyTo(stbi.stbi_uc, @ptrCast(pixels.?[0..image_size]));
         }
 
         self.texture = try Image.init(
@@ -967,7 +1005,7 @@ pub const HelloTriangleApp = struct {
 
         const command_buffer = try self.beginSingleTimeCommand();
         try self.transitionTextureLayout(self.texture.handle, .undefined, .transfer_dst_optimal, command_buffer);
-        self.copyBufferToImage(command_buffer, staging_buffer, self.texture, img_width, img_height);
+        self.copyBufferToImage(command_buffer, self.staging_buffer, self.texture, img_width, img_height);
         try self.transitionTextureLayout(self.texture.handle, .transfer_dst_optimal, .shader_read_only_optimal, command_buffer);
         const fence = try self.endSingleTimeCommand(command_buffer);
         self.awaitSingleTimeCommand(command_buffer, fence);
@@ -1104,53 +1142,48 @@ pub const HelloTriangleApp = struct {
         std.log.debug("creating vertex buffer of size {} for {} vertices", .{ vertices_size, vertices.len });
         std.log.debug("creating index buffer of size {} for {} indices", .{ indices_size, indices.len });
 
-        var staging_buffer = try Buffer.init(
-            buffer_size,
-            .{ .transfer_src_bit = true },
-            .{ .host_visible_bit = true, .host_coherent_bit = true },
-            self,
-        );
-        defer staging_buffer.deinit(self.device);
-
-        {
-            try staging_buffer.map(0, vertices_size, .{}, self.device);
-            defer staging_buffer.unmap(self.device);
-
-            try staging_buffer.fill(Vertex, vertices);
-        }
-
-        {
-            try staging_buffer.map(vertices_size, indices_size, .{}, self.device);
-            defer staging_buffer.unmap(self.device);
-
-            try staging_buffer.fill(Index, indices);
-        }
-
-        const mesh_memory = blk: {
-            var temp_buffer = try Buffer.init(
+        if (self.staging_buffer.size < buffer_size) {
+            self.staging_buffer.deinit(self.device);
+            self.staging_buffer = try Buffer.init(
                 buffer_size,
-                .{ .vertex_buffer_bit = true, .index_buffer_bit = true, .transfer_dst_bit = true },
-                .{ .device_local_bit = true },
+                .{ .transfer_src_bit = true },
+                .{ .host_visible_bit = true, .host_coherent_bit = true },
                 self,
             );
-            defer {
-                temp_buffer.owns_memory = false;
-                temp_buffer.deinit(self.device);
-            }
+        }
 
-            break :blk temp_buffer.memory;
-        };
+        {
+            try self.staging_buffer.map(0, vertices_size, .{}, self.device);
+            defer self.staging_buffer.unmap(self.device);
+
+            try self.staging_buffer.copyTo(Vertex, vertices);
+        }
+
+        {
+            try self.staging_buffer.map(vertices_size, indices_size, .{}, self.device);
+            defer self.staging_buffer.unmap(self.device);
+
+            try self.staging_buffer.copyTo(Index, indices);
+        }
+
+        self.mesh_memory, _ = try Buffer.initBackingBuffer(
+            buffer_size,
+            .{ .vertex_buffer_bit = true, .index_buffer_bit = true, .transfer_dst_bit = true },
+            .{ .device_local_bit = true },
+            false,
+            self,
+        );
+        errdefer self.device.freeMemory(self.mesh_memory, null);
 
         self.vertex_buffer = try .allocate(vertices_size, .{
             .vertex_buffer_bit = true,
             .transfer_dst_bit = true,
-        }, mesh_memory, 0, self);
-        self.vertex_buffer.owns_memory = true;
+        }, self.mesh_memory, 0, null, self);
         errdefer self.vertex_buffer.deinit(self.device);
 
         const command_buffer = try self.beginSingleTimeCommand();
 
-        self.device.cmdCopyBuffer(command_buffer, staging_buffer.handle, self.vertex_buffer.handle, &.{.{
+        self.device.cmdCopyBuffer(command_buffer, self.staging_buffer.handle, self.vertex_buffer.handle, &.{.{
             .src_offset = 0,
             .dst_offset = 0,
             .size = vertices_size,
@@ -1159,10 +1192,10 @@ pub const HelloTriangleApp = struct {
         self.index_buffer = try .allocate(indices_size, .{
             .index_buffer_bit = true,
             .transfer_dst_bit = true,
-        }, mesh_memory, vertices_size, self);
+        }, self.mesh_memory, vertices_size, null, self);
         errdefer self.index_buffer.deinit(self.device);
 
-        self.device.cmdCopyBuffer(command_buffer, staging_buffer.handle, self.index_buffer.handle, &.{.{
+        self.device.cmdCopyBuffer(command_buffer, self.staging_buffer.handle, self.index_buffer.handle, &.{.{
             .src_offset = vertices_size,
             .dst_offset = 0,
             .size = indices_size,
@@ -1187,9 +1220,25 @@ pub const HelloTriangleApp = struct {
             }
         }
 
-        inline for (&self.uniform_buffers) |*ubo| {
-            ubo.* = try Buffer.init(size, .{ .uniform_buffer_bit = true }, .{ .host_visible_bit = true, .host_coherent_bit = true }, self);
-            try ubo.map(0, size, .{}, self.device);
+        self.uniform_buffer_memory, const data_ptr = try Buffer.initBackingBuffer(
+            size * self.uniform_buffers.len,
+            .{ .uniform_buffer_bit = true },
+            .{ .host_visible_bit = true, .host_coherent_bit = true },
+            true,
+            self,
+        );
+        errdefer self.device.freeMemory(self.uniform_buffer_memory, null);
+
+        inline for (&self.uniform_buffers, 0..) |*ubo, i| {
+            const offset = size * i;
+            ubo.* = try .allocate(
+                size,
+                .{ .uniform_buffer_bit = true },
+                self.uniform_buffer_memory,
+                offset,
+                data_ptr.? + offset,
+                self,
+            );
         }
     }
 
@@ -1588,6 +1637,7 @@ pub const HelloTriangleApp = struct {
             .p_swapchains = &.{self.swapchain},
             .p_image_indices = &.{aquire_result.image_index},
         };
+
         const result = self.graphics_queue.presentKHR(&present_info_khr) catch |err| {
             if (err == error.OutOfDateKHR) {
                 try self.recreateSwapchain();
@@ -1619,7 +1669,7 @@ pub const HelloTriangleApp = struct {
             .proj = glm.Mat4.createPerspective(std.math.degreesToRadians(45), width / height, 0.1, 10),
         };
 
-        try self.uniform_buffers[current_image].fill(UniformBufferObject, &.{ubo});
+        try self.uniform_buffers[current_image].copyTo(UniformBufferObject, &.{ubo});
     }
 
     fn recreateSwapchain(self: *Self) !void {
@@ -1893,6 +1943,8 @@ pub const HelloTriangleApp = struct {
         self.graphics_queue.waitIdle() catch {};
         self.device.deviceWaitIdle() catch {};
 
+        self.staging_buffer.deinit(self.device);
+
         for (self.render_finished_semas) |sema| {
             self.device.destroySemaphore(sema, null);
         }
@@ -1907,11 +1959,13 @@ pub const HelloTriangleApp = struct {
 
         self.device.destroyDescriptorPool(self.descriptor_pool, null);
 
-        self.index_buffer.deinit(self.device);
-        self.vertex_buffer.deinit(self.device);
         for (&self.uniform_buffers) |*ubo| {
             ubo.deinit(self.device);
         }
+        self.device.freeMemory(self.uniform_buffer_memory, null);
+        self.index_buffer.deinit(self.device);
+        self.vertex_buffer.deinit(self.device);
+        self.device.freeMemory(self.mesh_memory, null);
 
         self.device.destroySampler(self.texture_sampler, null);
         self.device.destroyImageView(self.texture_image_view, null);
