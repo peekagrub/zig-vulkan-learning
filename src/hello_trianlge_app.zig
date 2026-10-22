@@ -209,6 +209,7 @@ const Image = struct {
         width: u32,
         height: u32,
         depth: u32,
+        mip_levels: u32,
         format: vk.Format,
         tiling: vk.ImageTiling,
         usage: vk.ImageUsageFlags,
@@ -219,7 +220,7 @@ const Image = struct {
             .image_type = .@"2d",
             .format = format,
             .extent = .{ .width = width, .height = height, .depth = depth },
-            .mip_levels = 1,
+            .mip_levels = mip_levels,
             .array_layers = 1,
             .samples = .{ .@"1_bit" = true },
             .tiling = tiling,
@@ -281,6 +282,7 @@ pub const HelloTriangleApp = struct {
     depth_image: Image = .{},
     depth_image_view: vk.ImageView = .null_handle,
 
+    mimpap_levels: u32 = 0,
     texture: Image = .{},
     texture_image_view: vk.ImageView = .null_handle,
     texture_sampler: vk.Sampler = .null_handle,
@@ -682,7 +684,7 @@ pub const HelloTriangleApp = struct {
         return old_swapchain;
     }
 
-    fn createImageView(self: *Self, image: vk.Image, format: vk.Format, aspect_flags: vk.ImageAspectFlags) !vk.ImageView {
+    fn createImageView(self: *Self, image: vk.Image, format: vk.Format, aspect_flags: vk.ImageAspectFlags, mip_levels: u32) !vk.ImageView {
         return self.device.createImageView(&.{
             .image = image,
             .view_type = .@"2d",
@@ -696,7 +698,7 @@ pub const HelloTriangleApp = struct {
             .subresource_range = .{
                 .aspect_mask = aspect_flags,
                 .base_mip_level = 0,
-                .level_count = 1,
+                .level_count = mip_levels,
                 .base_array_layer = 0,
                 .layer_count = 1,
             },
@@ -718,7 +720,7 @@ pub const HelloTriangleApp = struct {
         const format = self.swapchain_surface_format.format;
 
         for (self.swapchain_images, 0..) |image, i| {
-            self.swapchain_image_views[i] = try self.createImageView(image, format, .{ .color_bit = true });
+            self.swapchain_image_views[i] = try self.createImageView(image, format, .{ .color_bit = true }, 1);
         }
     }
 
@@ -917,6 +919,7 @@ pub const HelloTriangleApp = struct {
             width,
             height,
             1,
+            1,
             format,
             .optimal,
             .{ .depth_stencil_attachment_bit = true },
@@ -925,7 +928,7 @@ pub const HelloTriangleApp = struct {
         );
         errdefer self.depth_image.deinit(self.device);
 
-        self.depth_image_view = try self.createImageView(self.depth_image.handle, format, .{ .depth_bit = true });
+        self.depth_image_view = try self.createImageView(self.depth_image.handle, format, .{ .depth_bit = true }, 1);
         errdefer self.device.destroyImageView(self.depth_image_view, null);
     }
 
@@ -991,90 +994,198 @@ pub const HelloTriangleApp = struct {
             try self.staging_buffer.copyTo(stbi.stbi_uc, @ptrCast(pixels.?[0..image_size]));
         }
 
+        self.mimpap_levels = @as(u32, @intFromFloat(@floor(@log2(@as(f32, @floatFromInt(@max(tex_width, tex_height))))))) + 1;
+
+        const format = vk.Format.r8g8b8a8_srgb;
         self.texture = try Image.init(
             img_width,
             img_height,
             1,
-            .r8g8b8a8_srgb,
+            self.mimpap_levels,
+            format,
             .optimal,
-            .{ .transfer_dst_bit = true, .sampled_bit = true },
+            .{ .transfer_dst_bit = true, .transfer_src_bit = true, .sampled_bit = true },
             .{ .device_local_bit = true },
             self,
         );
         errdefer self.texture.deinit(self.device);
 
         const command_buffer = try self.beginSingleTimeCommand();
-        try self.transitionTextureLayout(self.texture.handle, .undefined, .transfer_dst_optimal, command_buffer);
-        self.copyBufferToImage(command_buffer, self.staging_buffer, self.texture, img_width, img_height);
-        try self.transitionTextureLayout(self.texture.handle, .transfer_dst_optimal, .shader_read_only_optimal, command_buffer);
+        self.transitionImageLayout(
+            command_buffer,
+            self.texture.handle,
+            .undefined,
+            .transfer_dst_optimal,
+            .{ .all_commands_bit = true },
+            .{},
+            .{ .copy_bit = true },
+            .{ .transfer_write_bit = true },
+            .{ .color_bit = true },
+            self.mimpap_levels,
+            0,
+        );
+        self.copyBufferToImage(command_buffer, self.staging_buffer.handle, self.texture.handle, img_width, img_height);
+        try self.generateMipmaps(
+            command_buffer,
+            self.texture.handle,
+            format,
+            @intCast(img_width),
+            @intCast(img_height),
+            self.mimpap_levels,
+        );
         const fence = try self.endSingleTimeCommand(command_buffer);
         self.awaitSingleTimeCommand(command_buffer, fence);
     }
 
+    fn generateMipmaps(
+        self: *const Self,
+        command_buffer: vk.CommandBuffer,
+        image: vk.Image,
+        format: vk.Format,
+        tex_width: i32,
+        tex_height: i32,
+        mimpap_levels: u32,
+    ) !void {
+        const format_properties = self.instance.getPhysicalDeviceFormatProperties(self.physical_device, format);
+
+        const optimal_tiling_flags: vk.Flags = @bitCast(format_properties.optimal_tiling_features);
+        const sample_linear_flag: vk.Flags = @bitCast(vk.FormatFeatureFlags{ .sampled_image_filter_linear_bit = true });
+
+        if (optimal_tiling_flags & sample_linear_flag == 0) {
+            return error.LinearSamplingNotSupported;
+        }
+
+        var mip_width = tex_width;
+        var mip_height = tex_height;
+
+        const log = std.log.scoped(.mipmap_gen);
+
+        self.transitionImageLayout(
+            command_buffer,
+            image,
+            .transfer_dst_optimal,
+            .transfer_dst_optimal,
+            .{ .copy_bit = true },
+            .{ .transfer_write_bit = true },
+            .{ .blit_bit = true },
+            .{ .transfer_write_bit = true },
+            .{ .color_bit = true },
+            mimpap_levels,
+            0,
+        );
+
+        for (1..mimpap_levels) |i| {
+            log.debug("generating mipmap level {}", .{i});
+            self.transitionImageLayout(
+                command_buffer,
+                image,
+                .transfer_dst_optimal,
+                .transfer_src_optimal,
+                .{ .blit_bit = true },
+                .{ .transfer_write_bit = true },
+                .{ .blit_bit = true },
+                .{ .transfer_read_bit = true },
+                .{ .color_bit = true },
+                1,
+                @intCast(i - 1),
+            );
+
+            self.device.cmdBlitImage2(command_buffer, &vk.BlitImageInfo2{
+                .src_image = image,
+                .src_image_layout = .transfer_src_optimal,
+                .dst_image = image,
+                .dst_image_layout = .transfer_dst_optimal,
+                .region_count = 1,
+                .p_regions = &.{vk.ImageBlit2{
+                    .src_subresource = .{
+                        .aspect_mask = .{ .color_bit = true },
+                        .mip_level = @intCast(i - 1),
+                        .base_array_layer = 0,
+                        .layer_count = 1,
+                    },
+                    .src_offsets = [2]vk.Offset3D{
+                        vk.Offset3D{ .x = 0, .y = 0, .z = 0 },
+                        vk.Offset3D{ .x = mip_width, .y = mip_height, .z = 1 },
+                    },
+                    .dst_subresource = .{
+                        .aspect_mask = .{ .color_bit = true },
+                        .mip_level = @intCast(i),
+                        .base_array_layer = 0,
+                        .layer_count = 1,
+                    },
+                    .dst_offsets = [2]vk.Offset3D{
+                        vk.Offset3D{ .x = 0, .y = 0, .z = 0 },
+                        vk.Offset3D{
+                            .x = if (1 < mip_width) @divFloor(mip_width, 2) else 1,
+                            .y = if (1 < mip_height) @divFloor(mip_height, 2) else 1,
+                            .z = 1,
+                        },
+                    },
+                }},
+                .filter = .linear,
+            });
+
+            self.transitionImageLayout(
+                command_buffer,
+                image,
+                .transfer_src_optimal,
+                .shader_read_only_optimal,
+                .{ .blit_bit = true },
+                .{ .transfer_read_bit = true },
+                .{ .fragment_shader_bit = true },
+                .{ .shader_read_bit = true },
+                .{ .color_bit = true },
+                1,
+                @intCast(i - 1),
+            );
+
+            if (1 < mip_width) {
+                mip_width = @divFloor(mip_width, 2);
+            }
+            if (1 < mip_height) {
+                mip_height = @divFloor(mip_height, 2);
+            }
+        }
+
+        self.transitionImageLayout(
+            command_buffer,
+            image,
+            .transfer_dst_optimal,
+            .shader_read_only_optimal,
+            .{ .blit_bit = true },
+            .{ .transfer_write_bit = true },
+            .{ .fragment_shader_bit = true },
+            .{ .shader_read_bit = true },
+            .{ .color_bit = true },
+            1,
+            mimpap_levels - 1,
+        );
+    }
+
     fn createTextureImageView(self: *Self) !void {
-        self.texture_image_view = try self.createImageView(self.texture.handle, .r8g8b8a8_srgb, .{ .color_bit = true });
+        self.texture_image_view = try self.createImageView(self.texture.handle, .r8g8b8a8_srgb, .{ .color_bit = true }, self.mimpap_levels);
     }
 
     fn createTextureSampler(self: *Self) !void {
         self.texture_sampler = try self.device.createSampler(&vk.SamplerCreateInfo{
             .mag_filter = .linear,
             .min_filter = .linear,
+            .mipmap_mode = .linear,
             .address_mode_u = .repeat,
             .address_mode_v = .repeat,
             .address_mode_w = .repeat,
+            .mip_lod_bias = 0,
             .anisotropy_enable = if (self.supports_anisotropy) .true else .false,
             .max_anisotropy = if (self.supports_anisotropy) self.instance.getPhysicalDeviceProperties(
                 self.physical_device,
             ).limits.max_sampler_anisotropy else 1,
             .compare_enable = .false,
             .compare_op = .never,
-            .mipmap_mode = .linear,
-            .mip_lod_bias = 0,
             .min_lod = 0,
-            .max_lod = 0,
+            .max_lod = vk.LOD_CLAMP_NONE,
             .border_color = .int_opaque_black,
             .unnormalized_coordinates = .false,
         }, null);
-    }
-
-    fn transitionTextureLayout(
-        self: *const Self,
-        image: vk.Image,
-        old_layout: vk.ImageLayout,
-        new_layout: vk.ImageLayout,
-        command_buffer: vk.CommandBuffer,
-    ) !void {
-        const src_stage, const src_mask, const dest_stage, const dest_mask = blk: {
-            if (old_layout == .undefined and new_layout == .transfer_dst_optimal) {
-                break :blk .{
-                    vk.PipelineStageFlags2{ .top_of_pipe_bit = true },
-                    vk.AccessFlags2{},
-                    vk.PipelineStageFlags2{ .copy_bit = true },
-                    vk.AccessFlags2{ .transfer_write_bit = true },
-                };
-            } else if (old_layout == .transfer_dst_optimal and new_layout == .shader_read_only_optimal) {
-                break :blk .{
-                    vk.PipelineStageFlags2{ .copy_bit = true },
-                    vk.AccessFlags2{ .transfer_write_bit = true },
-                    vk.PipelineStageFlags2{ .fragment_shader_bit = true },
-                    vk.AccessFlags2{ .shader_read_bit = true },
-                };
-            } else {
-                return error.UnsupportedLayoutTransition;
-            }
-        };
-
-        self.transitionImageLayout(
-            image,
-            old_layout,
-            new_layout,
-            src_mask,
-            dest_mask,
-            src_stage,
-            dest_stage,
-            .{ .color_bit = true },
-            command_buffer,
-        );
     }
 
     fn loadModel(self: *Self) !struct { std.ArrayListUnmanaged(Vertex), std.ArrayListUnmanaged(Index) } {
@@ -1260,22 +1371,26 @@ pub const HelloTriangleApp = struct {
         return .{ submit_fence, command_buffer };
     }
 
-    fn copyBufferToImage(self: *const Self, command_buffer: vk.CommandBuffer, buffer: Buffer, image: Image, width: u32, height: u32) void {
-        const region = vk.BufferImageCopy{
-            .buffer_offset = 0,
-            .buffer_row_length = 0,
-            .buffer_image_height = 0,
-            .image_subresource = .{
-                .aspect_mask = .{ .color_bit = true },
-                .mip_level = 0,
-                .base_array_layer = 0,
-                .layer_count = 1,
-            },
-            .image_offset = .{ .x = 0, .y = 0, .z = 0 },
-            .image_extent = .{ .width = width, .height = height, .depth = 1 },
-        };
-
-        self.device.cmdCopyBufferToImage(command_buffer, buffer.handle, image.handle, .transfer_dst_optimal, &.{region});
+    fn copyBufferToImage(self: *const Self, command_buffer: vk.CommandBuffer, buffer: vk.Buffer, image: vk.Image, width: u32, height: u32) void {
+        self.device.cmdCopyBufferToImage2(command_buffer, &vk.CopyBufferToImageInfo2{
+            .src_buffer = buffer,
+            .dst_image = image,
+            .dst_image_layout = .transfer_dst_optimal,
+            .region_count = 1,
+            .p_regions = &.{vk.BufferImageCopy2{
+                .buffer_offset = 0,
+                .buffer_row_length = 0,
+                .buffer_image_height = 0,
+                .image_subresource = .{
+                    .aspect_mask = .{ .color_bit = true },
+                    .mip_level = 0,
+                    .base_array_layer = 0,
+                    .layer_count = 1,
+                },
+                .image_offset = .{ .x = 0, .y = 0, .z = 0 },
+                .image_extent = .{ .width = width, .height = height, .depth = 1 },
+            }},
+        });
     }
 
     fn allocate(self: *const Self, requirements: vk.MemoryRequirements, properties: vk.MemoryPropertyFlags) !vk.DeviceMemory {
@@ -1453,27 +1568,31 @@ pub const HelloTriangleApp = struct {
         });
 
         self.transitionImageLayout(
+            command_buffer,
             self.swapchain_images[image_index],
             .undefined,
             .color_attachment_optimal,
+            .{ .color_attachment_output_bit = true },
             .{},
+            .{ .color_attachment_output_bit = true },
             .{ .color_attachment_write_bit = true },
-            .{ .color_attachment_output_bit = true },
-            .{ .color_attachment_output_bit = true },
             .{ .color_bit = true },
-            command_buffer,
+            1,
+            0,
         );
 
         self.transitionImageLayout(
+            command_buffer,
             self.depth_image.handle,
             .undefined,
             .depth_attachment_optimal,
-            .{ .depth_stencil_attachment_write_bit = true },
+            .{ .early_fragment_tests_bit = true, .late_fragment_tests_bit = true },
             .{ .depth_stencil_attachment_write_bit = true },
             .{ .early_fragment_tests_bit = true, .late_fragment_tests_bit = true },
-            .{ .early_fragment_tests_bit = true, .late_fragment_tests_bit = true },
+            .{ .depth_stencil_attachment_write_bit = true },
             .{ .depth_bit = true },
-            command_buffer,
+            1,
+            0,
         );
 
         const clear_color = vk.ClearColorValue{ .float_32 = .{ 0, 0, 0, 0 } };
@@ -1543,15 +1662,17 @@ pub const HelloTriangleApp = struct {
         }
 
         self.transitionImageLayout(
+            command_buffer,
             self.swapchain_images[image_index],
             .color_attachment_optimal,
             .present_src_khr,
-            .{ .color_attachment_write_bit = true },
-            .{},
             .{ .color_attachment_output_bit = true },
+            .{ .color_attachment_write_bit = true },
             .{ .bottom_of_pipe_bit = true },
+            .{},
             .{ .color_bit = true },
-            command_buffer,
+            1,
+            0,
         );
 
         try self.device.endCommandBuffer(command_buffer);
@@ -1559,15 +1680,17 @@ pub const HelloTriangleApp = struct {
 
     fn transitionImageLayout(
         self: *const Self,
+        command_buffer: vk.CommandBuffer,
         image: vk.Image,
         old_layout: vk.ImageLayout,
         new_layout: vk.ImageLayout,
-        src_access_mask: vk.AccessFlags2,
-        dst_access_mask: vk.AccessFlags2,
         src_stage_mask: vk.PipelineStageFlags2,
+        src_access_mask: vk.AccessFlags2,
         dst_stage_mask: vk.PipelineStageFlags2,
+        dst_access_mask: vk.AccessFlags2,
         aspect_flags: vk.ImageAspectFlags,
-        command_buffer: vk.CommandBuffer,
+        mip_levels: u32,
+        mip_base: u32,
     ) void {
         const barrier = vk.ImageMemoryBarrier2{
             .src_stage_mask = src_stage_mask,
@@ -1581,8 +1704,8 @@ pub const HelloTriangleApp = struct {
             .image = image,
             .subresource_range = .{
                 .aspect_mask = aspect_flags,
-                .base_mip_level = 0,
-                .level_count = 1,
+                .base_mip_level = mip_base,
+                .level_count = mip_levels,
                 .base_array_layer = 0,
                 .layer_count = 1,
             },

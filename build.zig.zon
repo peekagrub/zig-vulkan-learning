@@ -9,8 +9,8 @@
             .hash = "vulkan-0.0.0-r7Ytx759AwBNdwE-gHKt3vzRQaU7RFerBg3FmD7iTEv4",
         },
         .vulkan_headers = .{
-            .url = "git+https://github.com/KhronosGroup/Vulkan-Headers#74d8a6cb930c68ef617b202c3ff3c59d919e086b",
-            .hash = "N-V-__8AAEmOPgKPg4A_E180o4enTnzBT1MuP4MdCTY4YCOR",
+            .url = "git+https://github.com/KhronosGroup/Vulkan-Headers#acbb9391c0a597272800cd3f4363661c00a27c77",
+            .hash = "N-V-__8AAPm5iALOKQGshqZ5q9ftxd1jGhhUAj-ugRq-w-Yr",
         },
         .zglfw = .{
             .url = "git+https://github.com/zig-gamedev/zglfw#f04fdbfc5b6d8c9a12025013992ac1d48653931e",
