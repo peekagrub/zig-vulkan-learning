@@ -210,6 +210,7 @@ const Image = struct {
         height: u32,
         depth: u32,
         mip_levels: u32,
+        num_samples: vk.SampleCountFlags,
         format: vk.Format,
         tiling: vk.ImageTiling,
         usage: vk.ImageUsageFlags,
@@ -222,7 +223,7 @@ const Image = struct {
             .extent = .{ .width = width, .height = height, .depth = depth },
             .mip_levels = mip_levels,
             .array_layers = 1,
-            .samples = .{ .@"1_bit" = true },
+            .samples = num_samples,
             .tiling = tiling,
             .usage = usage,
             .sharing_mode = .exclusive,
@@ -261,7 +262,10 @@ pub const HelloTriangleApp = struct {
     surface: vk.SurfaceKHR = .null,
 
     supports_anisotropy: bool = false,
+    supports_sample_shading: bool = false,
+
     physical_device: vk.PhysicalDevice = undefined,
+    msaa_samples: vk.SampleCountFlags = .{ .@"1" = true },
     device: vk.DeviceProxy = undefined,
 
     staging_buffer: Buffer = .{},
@@ -423,11 +427,11 @@ pub const HelloTriangleApp = struct {
         try self.createCommandPool();
         errdefer self.device.destroyCommandPool(self.command_pool, null);
 
+        try self.createColorResources();
+        errdefer self.deinitColorResources();
+
         try self.createDepthResources();
-        errdefer {
-            self.device.destroyImageView(self.depth_image_view, null);
-            self.depth_image.deinit(self.device);
-        }
+        errdefer self.deinitDepthResources();
 
         try self.createTextureImage();
         errdefer {
@@ -563,34 +567,70 @@ pub const HelloTriangleApp = struct {
             return error.NoDevices;
         }
 
-        var suitable_pdev: ?vk.PhysicalDevice = null;
+        const SuitablePhysicalDevice = struct {
+            pdev: vk.PhysicalDevice,
+            supports_anisotropy: bool,
+            supports_sample_shading: bool,
+        };
+
+        var suitable_pdev: ?SuitablePhysicalDevice = null;
 
         for (physical_devices) |pdev| {
-            const is_suitable, const supports_anisotropy = try self.isDeviceSuitable(pdev);
-            if (is_suitable and supports_anisotropy) {
-                self.supports_anisotropy = true;
-                self.physical_device = pdev;
-                break;
-            } else if (is_suitable and !supports_anisotropy) {
-                suitable_pdev = pdev;
+            const is_suitable, const supports_anisotropy, const supports_sample_shading =
+                try self.isDeviceSuitable(pdev);
+            if (is_suitable) {
+                if (suitable_pdev) |s_pdev| {
+                    if ((supports_anisotropy and supports_sample_shading) and
+                        !(s_pdev.supports_anisotropy and s_pdev.supports_sample_shading))
+                    {
+                        suitable_pdev = .{
+                            .pdev = pdev,
+                            .supports_anisotropy = supports_anisotropy,
+                            .supports_sample_shading = supports_sample_shading,
+                        };
+                    }
+                } else {
+                    suitable_pdev = .{
+                        .pdev = pdev,
+                        .supports_anisotropy = supports_anisotropy,
+                        .supports_sample_shading = supports_sample_shading,
+                    };
+                }
             }
-        } else if (suitable_pdev) |pdev| {
-            self.physical_device = pdev;
+        }
+        if (suitable_pdev) |s_pdev| {
+            self.physical_device = s_pdev.pdev;
+            self.supports_anisotropy = s_pdev.supports_anisotropy;
+            self.supports_sample_shading = s_pdev.supports_sample_shading;
+
+            std.log.debug(
+                "PhysicalDevice found with: anisotropy: {}, sample rate shading: {}",
+                .{ self.supports_anisotropy, self.supports_sample_shading },
+            );
         } else {
             std.log.err("Found no suitable GPU", .{});
             return error.NoSuitableDevices;
         }
+
+        self.msaa_samples = self.getMaxUsableSampleCount();
     }
 
     fn createLogicalDevice(self: *Self) !void {
-        const queue_family_properties = try self.instance.getPhysicalDeviceQueueFamilyPropertiesAlloc(self.physical_device, self.allocator);
+        const queue_family_properties = try self.instance.getPhysicalDeviceQueueFamilyPropertiesAlloc(
+            self.physical_device,
+            self.allocator,
+        );
         defer self.allocator.free(queue_family_properties);
 
         self.graphics_queue_index = blk: {
             for (queue_family_properties, 0..) |properties, i| {
                 const family_index: u32 = @intCast(i);
 
-                const supports_surface = self.instance.getPhysicalDeviceSurfaceSupportKHR(self.physical_device, family_index, self.surface) catch .false;
+                const supports_surface = self.instance.getPhysicalDeviceSurfaceSupportKHR(
+                    self.physical_device,
+                    family_index,
+                    self.surface,
+                ) catch .false;
 
                 if (properties.queue_flags.graphics and supports_surface == .true) {
                     break :blk family_index;
@@ -606,10 +646,11 @@ pub const HelloTriangleApp = struct {
             .p_queue_priorities = &.{queue_priority},
         };
 
+        const sample_rate_shading: vk.Bool32 = if (self.supports_sample_shading) .true else .false;
+        const sampler_anisotropy: vk.Bool32 = if (self.supports_anisotropy) .true else .false;
+
         var feature_chain = struct {
-            feature: vk.PhysicalDeviceFeatures2 = .{ .features = .{
-                .sampler_anisotropy = .true,
-            } },
+            base: vk.PhysicalDeviceFeatures2 = .{ .features = .{} },
             vulkan_1_3: vk.PhysicalDeviceVulkan13Features = .{
                 .synchronization_2 = .true,
                 .dynamic_rendering = .true,
@@ -619,11 +660,13 @@ pub const HelloTriangleApp = struct {
             },
         }{};
         chain_structures(&feature_chain);
+        feature_chain.base.features.sample_rate_shading = sample_rate_shading;
+        feature_chain.base.features.sampler_anisotropy = sampler_anisotropy;
 
         const required_device_extensions = [_][:0]const u8{vk.device_extensions.khr_swapchain.name};
 
         const device_create_info: vk.DeviceCreateInfo = .{
-            .p_next = &feature_chain.feature,
+            .p_next = &feature_chain.base,
             .queue_create_info_count = 1,
             .p_queue_create_infos = &.{device_queue_create_info},
             .enabled_extension_count = @intCast(required_device_extensions.len),
@@ -807,9 +850,9 @@ pub const HelloTriangleApp = struct {
         };
 
         const multisampling = vk.PipelineMultisampleStateCreateInfo{
-            .rasterization_samples = .{ .@"1" = true },
-            .sample_shading_enable = .false,
-            .min_sample_shading = 1,
+            .rasterization_samples = self.msaa_samples,
+            .sample_shading_enable = if (self.supports_sample_shading) .true else .false,
+            .min_sample_shading = 0.2,
             .alpha_to_coverage_enable = .false,
             .alpha_to_one_enable = .false,
         };
@@ -917,6 +960,28 @@ pub const HelloTriangleApp = struct {
         self.command_pool = try self.device.createCommandPool(&pool_info, null);
     }
 
+    fn createColorResources(self: *Self) !void {
+        const format = self.swapchain_surface_format.format;
+        const width = self.swapchain_extent.width;
+        const height = self.swapchain_extent.height;
+
+        self.color_image = try Image.init(
+            width,
+            height,
+            1,
+            1,
+            self.msaa_samples,
+            format,
+            .optimal,
+            .{ .transient_attachment = true, .color_attachment = true },
+            .{ .device_local = true },
+            self,
+        );
+        errdefer self.color_image.deinit(self.device);
+
+        self.color_image_view = try self.createImageView(self.color_image.handle, format, .{ .color = true }, 1);
+        errdefer self.device.destroyImageView(self.color_image_view, null);
+    }
     fn createDepthResources(self: *Self) !void {
         const format = try self.findDepthFormat();
         const width = self.swapchain_extent.width;
@@ -927,6 +992,7 @@ pub const HelloTriangleApp = struct {
             height,
             1,
             1,
+            self.msaa_samples,
             format,
             .optimal,
             .{ .depth_stencil_attachment = true },
@@ -1009,6 +1075,7 @@ pub const HelloTriangleApp = struct {
             img_height,
             1,
             self.mimpap_levels,
+            .{ .@"1" = true },
             format,
             .optimal,
             .{ .transfer_dst = true, .transfer_src = true, .sampled = true },
@@ -1598,6 +1665,20 @@ pub const HelloTriangleApp = struct {
 
         self.transitionImageLayout(
             command_buffer,
+            self.color_image.handle,
+            .undefined,
+            .color_attachment_optimal,
+            .{ .color_attachment_output = true },
+            .{ .color_attachment_write = true },
+            .{ .color_attachment_output = true },
+            .{ .color_attachment_write = true },
+            .{ .color = true },
+            1,
+            0,
+        );
+
+        self.transitionImageLayout(
+            command_buffer,
             self.depth_image.handle,
             .undefined,
             .depth_attachment_optimal,
@@ -1613,14 +1694,15 @@ pub const HelloTriangleApp = struct {
         const clear_color = vk.ClearColorValue{ .float_32 = .{ 0, 0, 0, 0 } };
         const clear_depth = vk.ClearDepthStencilValue{ .depth = 1, .stencil = 0 };
 
-        const attachment_info = vk.RenderingAttachmentInfo{
-            .image_view = self.swapchain_image_views[image_index],
+        const color_attachment_info = vk.RenderingAttachmentInfo{
+            .image_view = self.color_image_view,
             .image_layout = .color_attachment_optimal,
             .load_op = .clear,
-            .store_op = .store,
+            .store_op = .dont_care,
             .clear_value = .{ .color = clear_color },
-            .resolve_mode = .{},
-            .resolve_image_layout = .undefined,
+            .resolve_mode = .{ .average = true },
+            .resolve_image_view = self.swapchain_image_views[image_index],
+            .resolve_image_layout = .color_attachment_optimal,
         };
 
         const depth_attachment_info = vk.RenderingAttachmentInfo{
@@ -1637,7 +1719,7 @@ pub const HelloTriangleApp = struct {
             .render_area = .{ .offset = .{ .x = 0, .y = 0 }, .extent = self.swapchain_extent },
             .layer_count = 1,
             .color_attachment_count = 1,
-            .p_color_attachments = &.{attachment_info},
+            .p_color_attachments = &.{color_attachment_info},
             .p_depth_attachment = &depth_attachment_info,
             .view_mask = 0,
         };
@@ -1888,6 +1970,20 @@ pub const HelloTriangleApp = struct {
         return found_present_mode;
     }
 
+    fn getMaxUsableSampleCount(self: *const Self) vk.SampleCountFlags {
+        const properties = self.instance.getPhysicalDeviceProperties(self.physical_device);
+        const counts: vk.SampleCountFlags = @fromBackingInt(@backingInt(properties.limits.framebuffer_color_sample_counts) &
+            @backingInt(properties.limits.framebuffer_depth_sample_counts));
+
+        if (counts.@"64") return .{ .@"64" = true };
+        if (counts.@"32") return .{ .@"32" = true };
+        if (counts.@"16") return .{ .@"16" = true };
+        if (counts.@"8") return .{ .@"8" = true };
+        if (counts.@"4") return .{ .@"4" = true };
+        if (counts.@"2") return .{ .@"2" = true };
+        return .{ .@"1" = true };
+    }
+
     fn getRequiredInstanceExtensions(self: *const Self) !std.ArrayList([*:0]const u8) {
         var extensions: std.ArrayList([*:0]const u8) = .empty;
         errdefer extensions.deinit(self.allocator);
@@ -1971,7 +2067,7 @@ pub const HelloTriangleApp = struct {
         return layers;
     }
 
-    fn isDeviceSuitable(self: *const Self, physical_device: vk.PhysicalDevice) !struct { bool, bool } {
+    fn isDeviceSuitable(self: *const Self, physical_device: vk.PhysicalDevice) !struct { bool, bool, bool } {
         const properties = self.instance.getPhysicalDeviceProperties(physical_device);
 
         var feature_chain = struct {
@@ -1995,7 +2091,11 @@ pub const HelloTriangleApp = struct {
             for (queue_families, 0..) |queue_family, i| {
                 const family_index: u32 = @intCast(i);
 
-                const supports_surface = self.instance.getPhysicalDeviceSurfaceSupportKHR(physical_device, family_index, self.surface) catch .false;
+                const supports_surface = self.instance.getPhysicalDeviceSurfaceSupportKHR(
+                    physical_device,
+                    family_index,
+                    self.surface,
+                ) catch .false;
 
                 if (queue_family.queue_flags.graphics and supports_surface == .true) {
                     break :blk true;
@@ -2007,7 +2107,11 @@ pub const HelloTriangleApp = struct {
 
         const device_extensions = [_][*:0]const u8{vk.device_extensions.khr_swapchain.name};
 
-        const device_extension_properties = try self.instance.enumerateDeviceExtensionPropertiesAlloc(physical_device, null, self.allocator);
+        const device_extension_properties = try self.instance.enumerateDeviceExtensionPropertiesAlloc(
+            physical_device,
+            null,
+            self.allocator,
+        );
         defer self.allocator.free(device_extension_properties);
 
         const supports_required_extensions = blk: {
@@ -2034,7 +2138,8 @@ pub const HelloTriangleApp = struct {
             }
         }
 
-        const supports_required_features = feature_chain.vulkan_1_3.dynamic_rendering == .true and
+        const supports_required_features =
+            feature_chain.vulkan_1_3.dynamic_rendering == .true and
             feature_chain.vulkan_1_3.synchronization_2 == .true and
             feature_chain.extended_dynamic_state.extended_dynamic_state == .true;
         if (!supports_required_features) {
@@ -2042,21 +2147,25 @@ pub const HelloTriangleApp = struct {
             std.log.debug("Found features: {}", .{feature_chain});
         }
 
+        const supports_anisotropy = feature_chain.base.features.sampler_anisotropy == .true;
+        const supports_sample_shading = feature_chain.base.features.sample_rate_shading == .true;
+
         if (supports_vulkan_1_4 and supports_graphics and supports_required_extensions and supports_required_features) {
-            if (feature_chain.base.features.sampler_anisotropy == .true) {
-                return .{ true, true };
-            } else {
-                return .{ true, false };
-            }
+            return .{ true, supports_anisotropy, supports_sample_shading };
         }
 
-        return .{ false, false };
+        return .{ false, false, false };
     }
 
     fn deinitWindow(self: *const Self) void {
         self.window.destroy();
 
         glfw.terminate();
+    }
+
+    fn deinitColorResources(self: *const Self) void {
+        self.device.destroyImageView(self.color_image_view, null);
+        self.color_image.deinit(self.device);
     }
 
     fn deinitDepthResources(self: *const Self) void {
@@ -2108,8 +2217,9 @@ pub const HelloTriangleApp = struct {
         self.device.destroyImageView(self.texture_image_view, null);
         self.texture.deinit(self.device);
 
-        self.device.destroyImageView(self.depth_image_view, null);
-        self.depth_image.deinit(self.device);
+        self.deinitDepthResources();
+
+        self.deinitColorResources();
 
         self.device.destroyCommandPool(self.command_pool, null);
 
