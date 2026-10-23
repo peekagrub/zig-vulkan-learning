@@ -199,11 +199,9 @@ const Buffer = struct {
 };
 
 const Image = struct {
-    width: u32 = 0,
-    height: u32 = 0,
-    depth: u32 = 0,
     handle: vk.Image = .null,
     memory: vk.DeviceMemory = .null,
+    memory_requirements: vk.MemoryRequirements = undefined,
 
     fn init(
         width: u32,
@@ -231,13 +229,56 @@ const Image = struct {
         }, null);
         errdefer app.device.destroyImage(image, null);
 
-        const mem_requirments = app.device.getImageMemoryRequirements(image);
+        const mem_requirements = app.device.getImageMemoryRequirements(image);
 
-        const memory = try app.allocate(mem_requirments, properties);
+        const memory = try app.allocate(mem_requirements, properties);
 
         try app.device.bindImageMemory(image, memory, 0);
 
-        return .{ .width = width, .height = height, .depth = depth, .handle = image, .memory = memory };
+        return .{
+            .handle = image,
+            .memory = memory,
+            .memory_requirements = mem_requirements,
+        };
+    }
+
+    fn recreate(
+        self: *Image,
+        width: u32,
+        height: u32,
+        depth: u32,
+        mip_levels: u32,
+        num_samples: vk.SampleCountFlags,
+        format: vk.Format,
+        tiling: vk.ImageTiling,
+        usage: vk.ImageUsageFlags,
+        properties: vk.MemoryPropertyFlags,
+        app: *const HelloTriangleApp,
+    ) !void {
+        app.device.destroyImage(self.handle, null);
+
+        self.handle = try app.device.createImage(&vk.ImageCreateInfo{
+            .image_type = .@"2d",
+            .format = format,
+            .extent = .{ .width = width, .height = height, .depth = depth },
+            .mip_levels = mip_levels,
+            .array_layers = 1,
+            .samples = num_samples,
+            .tiling = tiling,
+            .usage = usage,
+            .sharing_mode = .exclusive,
+            .initial_layout = .undefined,
+        }, null);
+        errdefer app.device.destroyImage(self.handle, null);
+
+        const mem_requirements = app.device.getImageMemoryRequirements(self.handle);
+
+        if (mem_requirements.size > self.memory_requirements.size) {
+            app.device.freeMemory(self.memory, null);
+            self.memory_requirements = mem_requirements;
+            self.memory = try app.allocate(mem_requirements, properties);
+        }
+        try app.device.bindImageMemory(self.handle, self.memory, 0);
     }
 
     fn deinit(self: *const Image, device: vk.DeviceProxy) void {
@@ -982,10 +1023,38 @@ pub const HelloTriangleApp = struct {
         self.color_image_view = try self.createImageView(self.color_image.handle, format, .{ .color = true }, 1);
         errdefer self.device.destroyImageView(self.color_image_view, null);
     }
+
+    fn recreateColorResources(self: *Self) !void {
+        const format = self.swapchain_surface_format.format;
+        const width = self.swapchain_extent.width;
+        const height = self.swapchain_extent.height;
+
+        try self.color_image.recreate(
+            width,
+            height,
+            1,
+            1,
+            self.msaa_samples,
+            format,
+            .optimal,
+            .{ .transient_attachment = true, .color_attachment = true },
+            .{ .device_local = true },
+            self,
+        );
+        errdefer self.color_image.deinit(self.device);
+
+        if (self.color_image_view != .null) {
+            self.device.destroyImageView(self.color_image_view, null);
+        }
+        self.color_image_view = try self.createImageView(self.color_image.handle, format, .{ .color = true }, 1);
+    }
+
     fn createDepthResources(self: *Self) !void {
         const format = try self.findDepthFormat();
         const width = self.swapchain_extent.width;
         const height = self.swapchain_extent.height;
+
+        self.depth_format = format;
 
         self.depth_image = try Image.init(
             width,
@@ -1003,6 +1072,31 @@ pub const HelloTriangleApp = struct {
 
         self.depth_image_view = try self.createImageView(self.depth_image.handle, format, .{ .depth = true }, 1);
         errdefer self.device.destroyImageView(self.depth_image_view, null);
+    }
+
+    fn recreateDepthResources(self: *Self) !void {
+        const format = self.depth_format;
+        const width = self.swapchain_extent.width;
+        const height = self.swapchain_extent.height;
+
+        try self.depth_image.recreate(
+            width,
+            height,
+            1,
+            1,
+            self.msaa_samples,
+            format,
+            .optimal,
+            .{ .depth_stencil_attachment = true },
+            .{ .device_local = true },
+            self,
+        );
+        errdefer self.depth_image.deinit(self.device);
+
+        if (self.depth_image_view != .null) {
+            self.device.destroyImageView(self.depth_image_view, null);
+        }
+        self.depth_image_view = try self.createImageView(self.depth_image.handle, format, .{ .depth = true }, 1);
     }
 
     fn findDepthFormat(self: *const Self) !vk.Format {
@@ -1818,15 +1912,24 @@ pub const HelloTriangleApp = struct {
     fn drawFrame(self: *Self) !void {
         _ = try self.device.waitForFences(&.{self.draw_fences[self.frame_index]}, .true, std.math.maxInt(u64));
 
-        const aquire_result = self.device.acquireNextImageKHR(self.swapchain, std.math.maxInt(u64), self.present_complete_semas[self.frame_index], .null) catch |err| {
+        const aquire_result = self.device.acquireNextImageKHR(
+            self.swapchain,
+            std.math.maxInt(u64),
+            self.present_complete_semas[self.frame_index],
+            .null,
+        ) catch |err| {
             if (err == error.OutOfDateKHR) {
-                try self.recreateSwapchain();
+                self.framebuffer_resized = true;
                 return;
             } else {
                 std.log.err("Failed to aquire the next swapchain image", .{});
                 return err;
             }
         };
+        if (aquire_result.result == .suboptimal_khr) {
+            self.framebuffer_resized = true;
+        }
+
         try self.device.resetFences(&.{self.draw_fences[self.frame_index]});
 
         defer self.frame_index = (self.frame_index + 1) % max_frames_in_flight;
@@ -1859,7 +1962,7 @@ pub const HelloTriangleApp = struct {
 
         const result = self.graphics_queue.presentKHR(&present_info_khr) catch |err| {
             if (err == error.OutOfDateKHR) {
-                try self.recreateSwapchain();
+                self.framebuffer_resized = true;
                 return;
             } else {
                 std.log.err("Failed to aquire the next swapchain image", .{});
@@ -1897,12 +2000,12 @@ pub const HelloTriangleApp = struct {
         try self.graphics_queue.waitIdle();
 
         self.deinitSwapchain(true);
-        self.deinitDepthResources();
 
         const old_swapchain = try self.createSwapchain();
         self.device.destroySwapchainKHR(old_swapchain, null);
         try self.createImageViews();
-        try self.createDepthResources();
+        try self.recreateColorResources();
+        try self.recreateDepthResources();
     }
 
     fn createShaderModule(self: *const Self, code: []const u8) !vk.ShaderModule {
