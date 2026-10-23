@@ -327,6 +327,7 @@ pub const HelloTriangleApp = struct {
     color_image: Image = .{},
     color_image_view: vk.ImageView = .null,
 
+    depth_format: vk.Format = .undefined,
     depth_image: Image = .{},
     depth_image_view: vk.ImageView = .null,
 
@@ -830,15 +831,27 @@ pub const HelloTriangleApp = struct {
     }
 
     fn createGraphicsPipeline(self: *Self) !void {
-        const shader_path = if (build_options.zig_shader)
-            "shaders/zig.spv"
-        else
-            "shaders/slang.spv";
+        const shader_module = blk: {
+            const shader_path = if (build_options.zig_shader)
+                "shaders/zig.spv"
+            else
+                "shaders/slang.spv";
 
-        const shader = try Io.Dir.readFileAlloc(Io.Dir.cwd(), self.io, shader_path, self.allocator, .unlimited);
-        defer self.allocator.free(shader);
+            const shader_file = try Io.Dir.openFile(Io.Dir.cwd(), self.io, shader_path, .{ .mode = .read_only, .allow_directory = false });
+            defer shader_file.close(self.io);
 
-        const shader_module = try self.createShaderModule(shader);
+            const shader_file_stat = try shader_file.stat(self.io);
+
+            var shader_mmap = try shader_file.createMemoryMap(self.io, .{
+                .len = shader_file_stat.size,
+                .protection = .{ .read = true, .write = false },
+            });
+            defer shader_mmap.destroy(self.io);
+
+            try shader_mmap.read(self.io);
+
+            break :blk try self.createShaderModule(shader_mmap.memory);
+        };
         defer self.device.destroyShaderModule(shader_module, null);
 
         const shader_stages: []const vk.PipelineShaderStageCreateInfo = &.{
