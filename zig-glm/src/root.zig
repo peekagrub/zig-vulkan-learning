@@ -707,7 +707,7 @@ pub fn as(comptime Real: type, comptime api: GraphicsApi) type {
         };
 
         pub const Mat2 = extern struct {
-            fields: [2]@Vector(2, Real),
+            fields: [2][2]Real,
 
             pub const zero = Mat2{
                 .fields = .{
@@ -725,7 +725,7 @@ pub fn as(comptime Real: type, comptime api: GraphicsApi) type {
         };
 
         pub const Mat3 = extern struct {
-            fields: [3]@Vector(3, Real),
+            fields: [3][3]Real,
 
             pub const zero = Mat3{
                 .fields = .{
@@ -747,7 +747,7 @@ pub fn as(comptime Real: type, comptime api: GraphicsApi) type {
         pub const Mat4 = extern struct {
             const Self = @This();
 
-            fields: [4]@Vector(4, Real) align(16),
+            fields: [4][4]Real align(16),
 
             pub const zero = Mat4{
                 .fields = .{

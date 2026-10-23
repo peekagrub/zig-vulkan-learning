@@ -15,8 +15,8 @@ const Io = std.Io;
 const StructureChain = util.StructureChain;
 const chain_structures = util.chain_structures;
 
-const use_validation: bool = builtin.mode == .Debug;
-const use_custom_proc: bool = builtin.os.tag == .linux;
+const use_validation: bool = builtin.mode == .debug;
+const use_custom_proc: bool = builtin.target.os.tag == .linux;
 
 const model_path: [:0]const u8 = "models/viking_room.obj";
 const texture_path: [:0]const u8 = "textures/viking_room.png";
@@ -67,9 +67,9 @@ const UniformBufferObject = extern struct {
 
 const Buffer = struct {
     size: vk.DeviceSize = 0,
-    handle: vk.Buffer = .null_handle,
+    handle: vk.Buffer = .null,
     owns_memory: bool = false,
-    memory: vk.DeviceMemory = .null_handle,
+    memory: vk.DeviceMemory = .null,
     data: ?*anyopaque = null,
     mapped_size: vk.DeviceSize = 0,
 
@@ -202,8 +202,8 @@ const Image = struct {
     width: u32 = 0,
     height: u32 = 0,
     depth: u32 = 0,
-    handle: vk.Image = .null_handle,
-    memory: vk.DeviceMemory = .null_handle,
+    handle: vk.Image = .null,
+    memory: vk.DeviceMemory = .null,
 
     fn init(
         width: u32,
@@ -258,10 +258,10 @@ pub const HelloTriangleApp = struct {
     vkb: vk.BaseWrapper = undefined,
     instance: vk.InstanceProxy = undefined,
     debug_messenger: if (use_validation) vk.DebugUtilsMessengerEXT else void = undefined,
-    surface: vk.SurfaceKHR = .null_handle,
+    surface: vk.SurfaceKHR = .null,
 
     supports_anisotropy: bool = false,
-    physical_device: vk.PhysicalDevice = .null_handle,
+    physical_device: vk.PhysicalDevice = undefined,
     device: vk.DeviceProxy = undefined,
 
     staging_buffer: Buffer = .{},
@@ -269,42 +269,46 @@ pub const HelloTriangleApp = struct {
     graphics_queue_index: u32 = std.math.maxInt(u32),
     graphics_queue: vk.QueueProxy = undefined,
 
-    swapchain: vk.SwapchainKHR = .null_handle,
+    swapchain: vk.SwapchainKHR = .null,
     swapchain_images: []vk.Image = &.{},
     swapchain_surface_format: vk.SurfaceFormatKHR = .{ .format = undefined, .color_space = .srgb_nonlinear_khr },
     swapchain_extent: vk.Extent2D = .{ .width = 0, .height = 0 },
     swapchain_image_views: []vk.ImageView = &.{},
 
-    descriptor_set_layout: vk.DescriptorSetLayout = .null_handle,
-    pipeline_layout: vk.PipelineLayout = .null_handle,
-    graphics_pipeline: vk.Pipeline = .null_handle,
+    descriptor_set_layout: vk.DescriptorSetLayout = .null,
+    pipeline_layout: vk.PipelineLayout = .null,
+    graphics_pipeline: vk.Pipeline = .null,
+
+    color_image: Image = .{},
+    color_image_view: vk.ImageView = .null,
 
     depth_image: Image = .{},
-    depth_image_view: vk.ImageView = .null_handle,
+    depth_image_view: vk.ImageView = .null,
 
     mimpap_levels: u32 = 0,
     texture: Image = .{},
-    texture_image_view: vk.ImageView = .null_handle,
-    texture_sampler: vk.Sampler = .null_handle,
+    texture_image_view: vk.ImageView = .null,
+    texture_sampler: vk.Sampler = .null,
 
     vertex_count: u32 = 0,
     index_count: u32 = 0,
-    mesh_memory: vk.DeviceMemory = .null_handle,
+    mesh_memory: vk.DeviceMemory = .null,
     vertex_buffer: Buffer = .{},
     index_buffer: Buffer = .{},
 
-    uniform_buffer_memory: vk.DeviceMemory = .null_handle,
-    uniform_buffers: [max_frames_in_flight]Buffer = [1]Buffer{.{}} ** max_frames_in_flight,
+    uniform_buffer_memory: vk.DeviceMemory = .null,
+    uniform_buffers: [max_frames_in_flight]Buffer = @splat(.{}),
 
-    descriptor_pool: vk.DescriptorPool = .null_handle,
-    descriptor_sets: [max_frames_in_flight]vk.DescriptorSet = [1]vk.DescriptorSet{.null_handle} ** max_frames_in_flight,
+    descriptor_pool: vk.DescriptorPool = .null,
+    descriptor_sets: [max_frames_in_flight]vk.DescriptorSet = @splat(.null),
 
-    command_pool: vk.CommandPool = .null_handle,
-    command_buffers: [max_frames_in_flight]vk.CommandBuffer = [1]vk.CommandBuffer{.null_handle} ** max_frames_in_flight,
+    command_pool: vk.CommandPool = .null,
+    command_buffers: [max_frames_in_flight]vk.CommandBuffer = @splat(undefined),
+    command_buffer_proxies: [max_frames_in_flight]vk.CommandBufferProxy = @splat(undefined),
 
-    present_complete_semas: [max_frames_in_flight]vk.Semaphore = [1]vk.Semaphore{.null_handle} ** max_frames_in_flight,
+    present_complete_semas: [max_frames_in_flight]vk.Semaphore = @splat(.null),
     render_finished_semas: []vk.Semaphore = &.{},
-    draw_fences: [max_frames_in_flight]vk.Fence = [1]vk.Fence{.null_handle} ** max_frames_in_flight,
+    draw_fences: [max_frames_in_flight]vk.Fence = @splat(.null),
     frame_index: usize = 0,
 
     framebuffer_resized: bool = false,
@@ -371,7 +375,7 @@ pub const HelloTriangleApp = struct {
             errdefer vk_loader.deinit();
         }
 
-        self.swapchain = .null_handle;
+        self.swapchain = .null;
 
         try self.createInstance();
         errdefer {
@@ -460,7 +464,7 @@ pub const HelloTriangleApp = struct {
         try self.createDescriptorSets();
 
         try self.createCommandBuffers();
-        errdefer self.device.freeCommandBuffers(self.command_pool, @ptrCast(&self.command_buffers));
+        errdefer self.device.freeCommandBuffers(self.command_pool, &self.command_buffers);
 
         try self.createSyncObjects();
         errdefer {
@@ -494,15 +498,15 @@ pub const HelloTriangleApp = struct {
 
         const debug_create_info = vk.DebugUtilsMessengerCreateInfoEXT{
             .message_severity = .{
-                .verbose_bit_ext = true,
-                .info_bit_ext = false,
-                .warning_bit_ext = true,
-                .error_bit_ext = true,
+                .verbose_ext = true,
+                .info_ext = false,
+                .warning_ext = true,
+                .error_ext = true,
             },
             .message_type = .{
-                .general_bit_ext = true,
-                .validation_bit_ext = true,
-                .performance_bit_ext = true,
+                .general_ext = true,
+                .validation_ext = true,
+                .performance_ext = true,
             },
             .pfn_user_callback = &debugUtilsMessengerCallback,
             .p_user_data = null,
@@ -524,7 +528,7 @@ pub const HelloTriangleApp = struct {
 
         const create_info = vk.InstanceCreateInfo{
             .p_next = if (use_validation) &debug_create_info else null,
-            .flags = .{ .enumerate_portability_bit_khr = true },
+            .flags = .{ .enumerate_portability_khr = true },
             .p_application_info = &app_info,
             .enabled_extension_count = @intCast(extensions.items.len),
             .pp_enabled_extension_names = extensions.items.ptr,
@@ -559,7 +563,7 @@ pub const HelloTriangleApp = struct {
             return error.NoDevices;
         }
 
-        var suitable_pdev: vk.PhysicalDevice = .null_handle;
+        var suitable_pdev: ?vk.PhysicalDevice = null;
 
         for (physical_devices) |pdev| {
             const is_suitable, const supports_anisotropy = try self.isDeviceSuitable(pdev);
@@ -570,11 +574,9 @@ pub const HelloTriangleApp = struct {
             } else if (is_suitable and !supports_anisotropy) {
                 suitable_pdev = pdev;
             }
-        }
-
-        if (self.physical_device == .null_handle and suitable_pdev != .null_handle) {
-            self.physical_device = suitable_pdev;
-        } else if (self.physical_device == .null_handle) {
+        } else if (suitable_pdev) |pdev| {
+            self.physical_device = pdev;
+        } else {
             std.log.err("Found no suitable GPU", .{});
             return error.NoSuitableDevices;
         }
@@ -590,7 +592,7 @@ pub const HelloTriangleApp = struct {
 
                 const supports_surface = self.instance.getPhysicalDeviceSurfaceSupportKHR(self.physical_device, family_index, self.surface) catch .false;
 
-                if (properties.queue_flags.graphics_bit and supports_surface == .true) {
+                if (properties.queue_flags.graphics and supports_surface == .true) {
                     break :blk family_index;
                 }
             } else unreachable;
@@ -618,7 +620,7 @@ pub const HelloTriangleApp = struct {
         }{};
         chain_structures(&feature_chain);
 
-        const required_device_extensions = [_][:0]const u8{vk.extensions.khr_swapchain.name};
+        const required_device_extensions = [_][:0]const u8{vk.device_extensions.khr_swapchain.name};
 
         const device_create_info: vk.DeviceCreateInfo = .{
             .p_next = &feature_chain.feature,
@@ -663,10 +665,10 @@ pub const HelloTriangleApp = struct {
             .image_color_space = surface_format.color_space,
             .image_extent = extent,
             .image_array_layers = 1,
-            .image_usage = .{ .color_attachment_bit = true },
+            .image_usage = .{ .color_attachment = true },
             .image_sharing_mode = .exclusive,
             .pre_transform = surface_capabilities.current_transform,
-            .composite_alpha = .{ .opaque_bit_khr = true },
+            .composite_alpha = .{ .opaque_khr = true },
             .present_mode = present_mode,
             .clipped = .true,
             .old_swapchain = old_swapchain,
@@ -709,18 +711,18 @@ pub const HelloTriangleApp = struct {
         self.swapchain_image_views = try self.allocator.alloc(vk.ImageView, self.swapchain_images.len);
         errdefer {
             for (self.swapchain_image_views) |image_view| {
-                if (image_view != .null_handle) {
+                if (image_view != .null) {
                     self.device.destroyImageView(image_view, null);
                 } else break;
             }
             self.allocator.free(self.swapchain_image_views);
         }
-        @memset(self.swapchain_image_views, .null_handle);
+        @memset(self.swapchain_image_views, .null);
 
         const format = self.swapchain_surface_format.format;
 
         for (self.swapchain_images, 0..) |image, i| {
-            self.swapchain_image_views[i] = try self.createImageView(image, format, .{ .color_bit = true }, 1);
+            self.swapchain_image_views[i] = try self.createImageView(image, format, .{ .color = true }, 1);
         }
     }
 
@@ -729,12 +731,12 @@ pub const HelloTriangleApp = struct {
             .binding = 0,
             .descriptor_type = .uniform_buffer,
             .descriptor_count = 1,
-            .stage_flags = .{ .vertex_bit = true },
+            .stage_flags = .{ .vertex = true },
         }, vk.DescriptorSetLayoutBinding{
             .binding = 1,
             .descriptor_type = .combined_image_sampler,
             .descriptor_count = 1,
-            .stage_flags = .{ .fragment_bit = true },
+            .stage_flags = .{ .fragment = true },
         } };
 
         self.descriptor_set_layout = try self.device.createDescriptorSetLayout(&.{
@@ -757,12 +759,12 @@ pub const HelloTriangleApp = struct {
 
         const shader_stages: []const vk.PipelineShaderStageCreateInfo = &.{
             .{
-                .stage = .{ .vertex_bit = true },
+                .stage = .{ .vertex = true },
                 .module = shader_module,
                 .p_name = "vertMain",
             },
             .{
-                .stage = .{ .fragment_bit = true },
+                .stage = .{ .fragment = true },
                 .module = shader_module,
                 .p_name = "fragMain",
             },
@@ -795,7 +797,7 @@ pub const HelloTriangleApp = struct {
             .depth_clamp_enable = .false,
             .rasterizer_discard_enable = .false,
             .polygon_mode = .fill,
-            .cull_mode = .{ .back_bit = true },
+            .cull_mode = .{ .back = true },
             .front_face = .counter_clockwise,
             .depth_bias_enable = .false,
             .depth_bias_constant_factor = 0,
@@ -805,7 +807,7 @@ pub const HelloTriangleApp = struct {
         };
 
         const multisampling = vk.PipelineMultisampleStateCreateInfo{
-            .rasterization_samples = .{ .@"1_bit" = true },
+            .rasterization_samples = .{ .@"1" = true },
             .sample_shading_enable = .false,
             .min_sample_shading = 1,
             .alpha_to_coverage_enable = .false,
@@ -848,7 +850,7 @@ pub const HelloTriangleApp = struct {
             .src_alpha_blend_factor = .zero,
             .dst_alpha_blend_factor = .zero,
             .alpha_blend_op = .add,
-            .color_write_mask = .{ .r_bit = true, .g_bit = true, .b_bit = true, .a_bit = true },
+            .color_write_mask = .{ .r = true, .g = true, .b = true, .a = true },
         };
 
         const color_blending = vk.PipelineColorBlendStateCreateInfo{
@@ -884,7 +886,7 @@ pub const HelloTriangleApp = struct {
                 .p_dynamic_state = &dynamic_state,
                 .layout = self.pipeline_layout,
                 .subpass = 0,
-                .base_pipeline_handle = .null_handle,
+                .base_pipeline_handle = .null,
                 .base_pipeline_index = -1,
             },
             .rendering = vk.PipelineRenderingCreateInfo{
@@ -897,13 +899,18 @@ pub const HelloTriangleApp = struct {
         };
         chain_structures(&pipeline_create_chain);
 
-        _ = try self.device.createGraphicsPipelines(.null_handle, &.{pipeline_create_chain.graphics_pipeline}, null, @ptrCast(&self.graphics_pipeline));
+        _ = try self.device.createGraphicsPipelines(
+            .null,
+            &.{pipeline_create_chain.graphics_pipeline},
+            null,
+            @ptrCast(&self.graphics_pipeline),
+        );
         errdefer self.device.destroyPipeline(self.graphics_pipeline, null);
     }
 
     fn createCommandPool(self: *Self) !void {
         const pool_info = vk.CommandPoolCreateInfo{
-            .flags = .{ .reset_command_buffer_bit = true },
+            .flags = .{ .reset_command_buffer = true },
             .queue_family_index = self.graphics_queue_index,
         };
 
@@ -922,20 +929,20 @@ pub const HelloTriangleApp = struct {
             1,
             format,
             .optimal,
-            .{ .depth_stencil_attachment_bit = true },
-            .{ .device_local_bit = true },
+            .{ .depth_stencil_attachment = true },
+            .{ .device_local = true },
             self,
         );
         errdefer self.depth_image.deinit(self.device);
 
-        self.depth_image_view = try self.createImageView(self.depth_image.handle, format, .{ .depth_bit = true }, 1);
+        self.depth_image_view = try self.createImageView(self.depth_image.handle, format, .{ .depth = true }, 1);
         errdefer self.device.destroyImageView(self.depth_image_view, null);
     }
 
     fn findDepthFormat(self: *const Self) !vk.Format {
         return self.findSupportedFormat(&.{
             .d32_sfloat, .d32_sfloat_s8_uint, .d24_unorm_s8_uint,
-        }, .optimal, .{ .depth_stencil_attachment_bit = true }) catch |err| {
+        }, .optimal, .{ .depth_stencil_attachment = true }) catch |err| {
             std.log.err("No supported depth format", .{});
             return err;
         };
@@ -982,8 +989,8 @@ pub const HelloTriangleApp = struct {
 
         self.staging_buffer = try Buffer.init(
             image_size,
-            .{ .transfer_src_bit = true },
-            .{ .host_visible_bit = true, .host_coherent_bit = true },
+            .{ .transfer_src = true },
+            .{ .host_visible = true, .host_coherent = true },
             self,
         );
 
@@ -991,7 +998,7 @@ pub const HelloTriangleApp = struct {
             try self.staging_buffer.map(0, image_size, .{}, self.device);
             defer self.staging_buffer.unmap(self.device);
 
-            try self.staging_buffer.copyTo(stbi.stbi_uc, @ptrCast(pixels.?[0..image_size]));
+            try self.staging_buffer.copyTo(stbi.stbi_uc, pixels.?[0..image_size]);
         }
 
         self.mimpap_levels = @as(u32, @intFromFloat(@floor(@log2(@as(f32, @floatFromInt(@max(tex_width, tex_height))))))) + 1;
@@ -1004,8 +1011,8 @@ pub const HelloTriangleApp = struct {
             self.mimpap_levels,
             format,
             .optimal,
-            .{ .transfer_dst_bit = true, .transfer_src_bit = true, .sampled_bit = true },
-            .{ .device_local_bit = true },
+            .{ .transfer_dst = true, .transfer_src = true, .sampled = true },
+            .{ .device_local = true },
             self,
         );
         errdefer self.texture.deinit(self.device);
@@ -1016,11 +1023,11 @@ pub const HelloTriangleApp = struct {
             self.texture.handle,
             .undefined,
             .transfer_dst_optimal,
-            .{ .all_commands_bit = true },
+            .{ .all_commands = true },
             .{},
-            .{ .copy_bit = true },
-            .{ .transfer_write_bit = true },
-            .{ .color_bit = true },
+            .{ .copy = true },
+            .{ .transfer_write = true },
+            .{ .color = true },
             self.mimpap_levels,
             0,
         );
@@ -1039,7 +1046,7 @@ pub const HelloTriangleApp = struct {
 
     fn generateMipmaps(
         self: *const Self,
-        command_buffer: vk.CommandBuffer,
+        command_buffer: vk.CommandBufferProxy,
         image: vk.Image,
         format: vk.Format,
         tex_width: i32,
@@ -1049,7 +1056,7 @@ pub const HelloTriangleApp = struct {
         const format_properties = self.instance.getPhysicalDeviceFormatProperties(self.physical_device, format);
 
         const optimal_tiling_flags: vk.Flags = @bitCast(format_properties.optimal_tiling_features);
-        const sample_linear_flag: vk.Flags = @bitCast(vk.FormatFeatureFlags{ .sampled_image_filter_linear_bit = true });
+        const sample_linear_flag: vk.Flags = @bitCast(vk.FormatFeatureFlags{ .sampled_image_filter_linear = true });
 
         if (optimal_tiling_flags & sample_linear_flag == 0) {
             return error.LinearSamplingNotSupported;
@@ -1065,11 +1072,11 @@ pub const HelloTriangleApp = struct {
             image,
             .transfer_dst_optimal,
             .transfer_dst_optimal,
-            .{ .copy_bit = true },
-            .{ .transfer_write_bit = true },
-            .{ .blit_bit = true },
-            .{ .transfer_write_bit = true },
-            .{ .color_bit = true },
+            .{ .copy = true },
+            .{ .transfer_write = true },
+            .{ .blit = true },
+            .{ .transfer_write = true },
+            .{ .color = true },
             mimpap_levels,
             0,
         );
@@ -1081,16 +1088,16 @@ pub const HelloTriangleApp = struct {
                 image,
                 .transfer_dst_optimal,
                 .transfer_src_optimal,
-                .{ .blit_bit = true },
-                .{ .transfer_write_bit = true },
-                .{ .blit_bit = true },
-                .{ .transfer_read_bit = true },
-                .{ .color_bit = true },
+                .{ .blit = true },
+                .{ .transfer_write = true },
+                .{ .blit = true },
+                .{ .transfer_read = true },
+                .{ .color = true },
                 1,
                 @intCast(i - 1),
             );
 
-            self.device.cmdBlitImage2(command_buffer, &vk.BlitImageInfo2{
+            command_buffer.blitImage2(&vk.BlitImageInfo2{
                 .src_image = image,
                 .src_image_layout = .transfer_src_optimal,
                 .dst_image = image,
@@ -1098,7 +1105,7 @@ pub const HelloTriangleApp = struct {
                 .region_count = 1,
                 .p_regions = &.{vk.ImageBlit2{
                     .src_subresource = .{
-                        .aspect_mask = .{ .color_bit = true },
+                        .aspect_mask = .{ .color = true },
                         .mip_level = @intCast(i - 1),
                         .base_array_layer = 0,
                         .layer_count = 1,
@@ -1108,7 +1115,7 @@ pub const HelloTriangleApp = struct {
                         vk.Offset3D{ .x = mip_width, .y = mip_height, .z = 1 },
                     },
                     .dst_subresource = .{
-                        .aspect_mask = .{ .color_bit = true },
+                        .aspect_mask = .{ .color = true },
                         .mip_level = @intCast(i),
                         .base_array_layer = 0,
                         .layer_count = 1,
@@ -1130,11 +1137,11 @@ pub const HelloTriangleApp = struct {
                 image,
                 .transfer_src_optimal,
                 .shader_read_only_optimal,
-                .{ .blit_bit = true },
-                .{ .transfer_read_bit = true },
-                .{ .fragment_shader_bit = true },
-                .{ .shader_read_bit = true },
-                .{ .color_bit = true },
+                .{ .blit = true },
+                .{ .transfer_read = true },
+                .{ .fragment_shader = true },
+                .{ .shader_read = true },
+                .{ .color = true },
                 1,
                 @intCast(i - 1),
             );
@@ -1152,18 +1159,18 @@ pub const HelloTriangleApp = struct {
             image,
             .transfer_dst_optimal,
             .shader_read_only_optimal,
-            .{ .blit_bit = true },
-            .{ .transfer_write_bit = true },
-            .{ .fragment_shader_bit = true },
-            .{ .shader_read_bit = true },
-            .{ .color_bit = true },
+            .{ .blit = true },
+            .{ .transfer_write = true },
+            .{ .fragment_shader = true },
+            .{ .shader_read = true },
+            .{ .color = true },
             1,
             mimpap_levels - 1,
         );
     }
 
     fn createTextureImageView(self: *Self) !void {
-        self.texture_image_view = try self.createImageView(self.texture.handle, .r8g8b8a8_srgb, .{ .color_bit = true }, self.mimpap_levels);
+        self.texture_image_view = try self.createImageView(self.texture.handle, .r8g8b8a8_srgb, .{ .color = true }, self.mimpap_levels);
     }
 
     fn createTextureSampler(self: *Self) !void {
@@ -1189,20 +1196,22 @@ pub const HelloTriangleApp = struct {
     }
 
     fn loadModel(self: *Self) !struct { std.ArrayListUnmanaged(Vertex), std.ArrayListUnmanaged(Index) } {
-        const model_file = try Io.Dir.openFile(Io.Dir.cwd(), self.io, model_path, .{ .mode = .read_only, .allow_directory = false });
-        defer model_file.close(self.io);
+        var model = blk: {
+            const model_file = try Io.Dir.openFile(Io.Dir.cwd(), self.io, model_path, .{ .mode = .read_only, .allow_directory = false });
+            defer model_file.close(self.io);
 
-        const model_file_stat = try model_file.stat(self.io);
+            const model_file_stat = try model_file.stat(self.io);
 
-        var model_mmap = try model_file.createMemoryMap(self.io, .{
-            .len = model_file_stat.size,
-            .protection = .{ .read = true, .write = false },
-        });
-        defer model_mmap.destroy(self.io);
+            var model_mmap = try model_file.createMemoryMap(self.io, .{
+                .len = model_file_stat.size,
+                .protection = .{ .read = true, .write = false },
+            });
+            defer model_mmap.destroy(self.io);
 
-        try model_mmap.read(self.io);
+            try model_mmap.read(self.io);
 
-        var model = try obj.parseObj(self.allocator, model_mmap.memory);
+            break :blk try obj.parseObj(self.allocator, model_mmap.memory);
+        };
         defer model.deinit(self.allocator);
 
         var unique_vertices = std.ArrayHashMapUnmanaged(Vertex, Index, HashVertexContex, true).empty;
@@ -1257,8 +1266,8 @@ pub const HelloTriangleApp = struct {
             self.staging_buffer.deinit(self.device);
             self.staging_buffer = try Buffer.init(
                 buffer_size,
-                .{ .transfer_src_bit = true },
-                .{ .host_visible_bit = true, .host_coherent_bit = true },
+                .{ .transfer_src = true },
+                .{ .host_visible = true, .host_coherent = true },
                 self,
             );
         }
@@ -1279,34 +1288,34 @@ pub const HelloTriangleApp = struct {
 
         self.mesh_memory, _ = try Buffer.initBackingBuffer(
             buffer_size,
-            .{ .vertex_buffer_bit = true, .index_buffer_bit = true, .transfer_dst_bit = true },
-            .{ .device_local_bit = true },
+            .{ .vertex_buffer = true, .index_buffer = true, .transfer_dst = true },
+            .{ .device_local = true },
             false,
             self,
         );
         errdefer self.device.freeMemory(self.mesh_memory, null);
 
         self.vertex_buffer = try .allocate(vertices_size, .{
-            .vertex_buffer_bit = true,
-            .transfer_dst_bit = true,
+            .vertex_buffer = true,
+            .transfer_dst = true,
         }, self.mesh_memory, 0, null, self);
         errdefer self.vertex_buffer.deinit(self.device);
 
         const command_buffer = try self.beginSingleTimeCommand();
 
-        self.device.cmdCopyBuffer(command_buffer, self.staging_buffer.handle, self.vertex_buffer.handle, &.{.{
+        command_buffer.copyBuffer(self.staging_buffer.handle, self.vertex_buffer.handle, &.{.{
             .src_offset = 0,
             .dst_offset = 0,
             .size = vertices_size,
         }});
 
         self.index_buffer = try .allocate(indices_size, .{
-            .index_buffer_bit = true,
-            .transfer_dst_bit = true,
+            .index_buffer = true,
+            .transfer_dst = true,
         }, self.mesh_memory, vertices_size, null, self);
         errdefer self.index_buffer.deinit(self.device);
 
-        self.device.cmdCopyBuffer(command_buffer, self.staging_buffer.handle, self.index_buffer.handle, &.{.{
+        command_buffer.copyBuffer(self.staging_buffer.handle, self.index_buffer.handle, &.{.{
             .src_offset = vertices_size,
             .dst_offset = 0,
             .size = indices_size,
@@ -1325,7 +1334,7 @@ pub const HelloTriangleApp = struct {
         const size: vk.DeviceSize = @sizeOf(UniformBufferObject);
         errdefer {
             for (&self.uniform_buffers) |*ubo| {
-                if (ubo.handle != .null_handle) {
+                if (ubo.handle != .null) {
                     ubo.deinit(self.device);
                 }
             }
@@ -1333,8 +1342,8 @@ pub const HelloTriangleApp = struct {
 
         self.uniform_buffer_memory, const data_ptr = try Buffer.initBackingBuffer(
             size * self.uniform_buffers.len,
-            .{ .uniform_buffer_bit = true },
-            .{ .host_visible_bit = true, .host_coherent_bit = true },
+            .{ .uniform_buffer = true },
+            .{ .host_visible = true, .host_coherent = true },
             true,
             self,
         );
@@ -1344,7 +1353,7 @@ pub const HelloTriangleApp = struct {
             const offset = size * i;
             ubo.* = try .allocate(
                 size,
-                .{ .uniform_buffer_bit = true },
+                .{ .uniform_buffer = true },
                 self.uniform_buffer_memory,
                 offset,
                 data_ptr.? + offset,
@@ -1371,8 +1380,8 @@ pub const HelloTriangleApp = struct {
         return .{ submit_fence, command_buffer };
     }
 
-    fn copyBufferToImage(self: *const Self, command_buffer: vk.CommandBuffer, buffer: vk.Buffer, image: vk.Image, width: u32, height: u32) void {
-        self.device.cmdCopyBufferToImage2(command_buffer, &vk.CopyBufferToImageInfo2{
+    fn copyBufferToImage(_: *const Self, command_buffer: vk.CommandBufferProxy, buffer: vk.Buffer, image: vk.Image, width: u32, height: u32) void {
+        command_buffer.copyBufferToImage2(&vk.CopyBufferToImageInfo2{
             .src_buffer = buffer,
             .dst_image = image,
             .dst_image_layout = .transfer_dst_optimal,
@@ -1382,7 +1391,7 @@ pub const HelloTriangleApp = struct {
                 .buffer_row_length = 0,
                 .buffer_image_height = 0,
                 .image_subresource = .{
-                    .aspect_mask = .{ .color_bit = true },
+                    .aspect_mask = .{ .color = true },
                     .mip_level = 0,
                     .base_array_layer = 0,
                     .layer_count = 1,
@@ -1422,7 +1431,7 @@ pub const HelloTriangleApp = struct {
         } };
 
         const pool_info = vk.DescriptorPoolCreateInfo{
-            .flags = .{ .free_descriptor_set_bit = true },
+            .flags = .{ .free_descriptor_set = true },
             .max_sets = max_frames_in_flight,
             .pool_size_count = pool_sizes.len,
             .p_pool_sizes = (&pool_sizes).ptr,
@@ -1432,7 +1441,7 @@ pub const HelloTriangleApp = struct {
     }
 
     fn createDescriptorSets(self: *Self) !void {
-        const layouts = [1]vk.DescriptorSetLayout{self.descriptor_set_layout} ** max_frames_in_flight;
+        const layouts: [max_frames_in_flight]vk.DescriptorSetLayout = @splat(self.descriptor_set_layout);
         const alloc_info = vk.DescriptorSetAllocateInfo{
             .descriptor_pool = self.descriptor_pool,
             .descriptor_set_count = layouts.len,
@@ -1476,7 +1485,7 @@ pub const HelloTriangleApp = struct {
         }
     }
 
-    fn beginSingleTimeCommand(self: *const Self) !vk.CommandBuffer {
+    fn beginSingleTimeCommand(self: *const Self) !vk.CommandBufferProxy {
         const alloc_info = vk.CommandBufferAllocateInfo{
             .command_pool = self.command_pool,
             .level = .primary,
@@ -1487,31 +1496,33 @@ pub const HelloTriangleApp = struct {
 
         try self.device.allocateCommandBuffers(&alloc_info, @ptrCast(&command_buffer));
 
-        try self.device.beginCommandBuffer(command_buffer, &vk.CommandBufferBeginInfo{
-            .flags = .{ .one_time_submit_bit = true },
+        const proxy = vk.CommandBufferProxy.init(command_buffer, self.device.wrapper);
+
+        try proxy.beginCommandBuffer(&.{
+            .flags = .{ .one_time_submit = true },
         });
 
-        return command_buffer;
+        return proxy;
     }
 
-    fn endSingleTimeCommand(self: *const Self, command_buffer: vk.CommandBuffer) !vk.Fence {
-        const submit_fence = try self.device.createFence(&vk.FenceCreateInfo{
-            .flags = .{ .signaled_bit = false },
-        }, null);
+    fn endSingleTimeCommand(self: *const Self, command_buffer: vk.CommandBufferProxy) !vk.Fence {
+        try command_buffer.endCommandBuffer();
 
-        try self.device.endCommandBuffer(command_buffer);
+        const submit_fence = try self.device.createFence(&vk.FenceCreateInfo{
+            .flags = .{ .signaled = false },
+        }, null);
 
         try self.graphics_queue.submit(&.{vk.SubmitInfo{
             .command_buffer_count = 1,
-            .p_command_buffers = &.{command_buffer},
+            .p_command_buffers = &.{command_buffer.handle},
         }}, submit_fence);
 
         return submit_fence;
     }
 
-    fn awaitSingleTimeCommand(self: *const Self, command_buffer: vk.CommandBuffer, fence: vk.Fence) void {
+    fn awaitSingleTimeCommand(self: *const Self, command_buffer: vk.CommandBufferProxy, fence: vk.Fence) void {
         _ = self.device.waitForFences(&.{fence}, .true, std.math.maxInt(u64)) catch {};
-        self.device.freeCommandBuffers(self.command_pool, &.{command_buffer});
+        self.device.freeCommandBuffers(self.command_pool, &.{command_buffer.handle});
         self.device.destroyFence(fence, null);
     }
 
@@ -1522,31 +1533,35 @@ pub const HelloTriangleApp = struct {
             .command_buffer_count = max_frames_in_flight,
         };
 
-        try self.device.allocateCommandBuffers(&alloc_info, @ptrCast(&self.command_buffers));
+        try self.device.allocateCommandBuffers(&alloc_info, (&self.command_buffers).ptr);
+
+        inline for (self.command_buffers, &self.command_buffer_proxies) |cmd_buf, *cmd_proxy| {
+            cmd_proxy.* = .init(cmd_buf, self.device.wrapper);
+        }
     }
 
     fn createSyncObjects(self: *Self) !void {
         errdefer for (&self.present_complete_semas) |*sema| {
-            if (sema.* != .null_handle) {
+            if (sema.* != .null) {
                 self.device.destroySemaphore(sema.*, null);
-                sema.* = .null_handle;
+                sema.* = .null;
             }
         };
         self.render_finished_semas = try self.allocator.alloc(vk.Semaphore, self.swapchain_images.len);
-        @memset(self.render_finished_semas, .null_handle);
+        @memset(self.render_finished_semas, .null);
         errdefer {
             for (self.render_finished_semas) |*sema| {
-                if (sema.* != .null_handle) {
+                if (sema.* != .null) {
                     self.device.destroySemaphore(sema.*, null);
-                    sema.* = .null_handle;
+                    sema.* = .null;
                 }
             }
             self.allocator.free(self.render_finished_semas);
         }
         errdefer for (&self.draw_fences) |*fence| {
-            if (fence.* != .null_handle) {
+            if (fence.* != .null) {
                 self.device.destroyFence(fence.*, null);
-                fence.* = .null_handle;
+                fence.* = .null;
             }
         };
 
@@ -1556,15 +1571,15 @@ pub const HelloTriangleApp = struct {
 
         inline for (0..max_frames_in_flight) |i| {
             self.present_complete_semas[i] = try self.device.createSemaphore(&.{}, null);
-            self.draw_fences[i] = try self.device.createFence(&.{ .flags = .{ .signaled_bit = true } }, null);
+            self.draw_fences[i] = try self.device.createFence(&.{ .flags = .{ .signaled = true } }, null);
         }
     }
 
     fn recordCommandBuffer(self: *const Self, image_index: u32) !void {
-        const command_buffer = self.command_buffers[self.frame_index];
+        const command_buffer = self.command_buffer_proxies[self.frame_index];
 
-        try self.device.beginCommandBuffer(command_buffer, &vk.CommandBufferBeginInfo{
-            .flags = .{ .one_time_submit_bit = true },
+        try command_buffer.beginCommandBuffer(&vk.CommandBufferBeginInfo{
+            .flags = .{ .one_time_submit = true },
         });
 
         self.transitionImageLayout(
@@ -1572,11 +1587,11 @@ pub const HelloTriangleApp = struct {
             self.swapchain_images[image_index],
             .undefined,
             .color_attachment_optimal,
-            .{ .color_attachment_output_bit = true },
+            .{ .color_attachment_output = true },
             .{},
-            .{ .color_attachment_output_bit = true },
-            .{ .color_attachment_write_bit = true },
-            .{ .color_bit = true },
+            .{ .color_attachment_output = true },
+            .{ .color_attachment_write = true },
+            .{ .color = true },
             1,
             0,
         );
@@ -1586,11 +1601,11 @@ pub const HelloTriangleApp = struct {
             self.depth_image.handle,
             .undefined,
             .depth_attachment_optimal,
-            .{ .early_fragment_tests_bit = true, .late_fragment_tests_bit = true },
-            .{ .depth_stencil_attachment_write_bit = true },
-            .{ .early_fragment_tests_bit = true, .late_fragment_tests_bit = true },
-            .{ .depth_stencil_attachment_write_bit = true },
-            .{ .depth_bit = true },
+            .{ .early_fragment_tests = true, .late_fragment_tests = true },
+            .{ .depth_stencil_attachment_write = true },
+            .{ .early_fragment_tests = true, .late_fragment_tests = true },
+            .{ .depth_stencil_attachment_write = true },
+            .{ .depth = true },
             1,
             0,
         );
@@ -1628,16 +1643,15 @@ pub const HelloTriangleApp = struct {
         };
 
         {
-            self.device.cmdBeginRendering(command_buffer, &rendering_info);
-            defer self.device.cmdEndRendering(command_buffer);
+            command_buffer.beginRendering(&rendering_info);
+            defer command_buffer.endRendering();
 
-            self.device.cmdBindPipeline(command_buffer, .graphics, self.graphics_pipeline);
+            command_buffer.bindPipeline(.graphics, self.graphics_pipeline);
 
-            self.device.cmdBindVertexBuffers(command_buffer, 0, &.{self.vertex_buffer.handle}, &.{0});
-            self.device.cmdBindIndexBuffer(command_buffer, self.index_buffer.handle, 0, .uint32);
+            command_buffer.bindVertexBuffers(0, &.{self.vertex_buffer.handle}, &.{0});
+            command_buffer.bindIndexBuffer(self.index_buffer.handle, 0, .uint32);
 
-            self.device.cmdBindDescriptorSets(
-                command_buffer,
+            command_buffer.bindDescriptorSets(
                 .graphics,
                 self.pipeline_layout,
                 0,
@@ -1645,7 +1659,7 @@ pub const HelloTriangleApp = struct {
                 null,
             );
 
-            self.device.cmdSetViewport(command_buffer, 0, &.{.{
+            command_buffer.setViewport(0, &.{.{
                 .x = 0,
                 .y = 0,
                 .width = @floatFromInt(self.swapchain_extent.width),
@@ -1653,12 +1667,12 @@ pub const HelloTriangleApp = struct {
                 .min_depth = 0,
                 .max_depth = 1,
             }});
-            self.device.cmdSetScissor(command_buffer, 0, &.{.{
+            command_buffer.setScissor(0, &.{.{
                 .offset = .{ .x = 0, .y = 0 },
                 .extent = self.swapchain_extent,
             }});
 
-            self.device.cmdDrawIndexed(command_buffer, self.index_count, 1, 0, 0, 0);
+            command_buffer.drawIndexed(self.index_count, 1, 0, 0, 0);
         }
 
         self.transitionImageLayout(
@@ -1666,21 +1680,21 @@ pub const HelloTriangleApp = struct {
             self.swapchain_images[image_index],
             .color_attachment_optimal,
             .present_src_khr,
-            .{ .color_attachment_output_bit = true },
-            .{ .color_attachment_write_bit = true },
-            .{ .bottom_of_pipe_bit = true },
+            .{ .color_attachment_output = true },
+            .{ .color_attachment_write = true },
+            .{ .bottom_of_pipe = true },
             .{},
-            .{ .color_bit = true },
+            .{ .color = true },
             1,
             0,
         );
 
-        try self.device.endCommandBuffer(command_buffer);
+        try command_buffer.endCommandBuffer();
     }
 
     fn transitionImageLayout(
-        self: *const Self,
-        command_buffer: vk.CommandBuffer,
+        _: *const Self,
+        command_buffer: vk.CommandBufferProxy,
         image: vk.Image,
         old_layout: vk.ImageLayout,
         new_layout: vk.ImageLayout,
@@ -1716,13 +1730,13 @@ pub const HelloTriangleApp = struct {
             .p_image_memory_barriers = &.{barrier},
         };
 
-        self.device.cmdPipelineBarrier2(command_buffer, &dependency_info);
+        command_buffer.pipelineBarrier2(&dependency_info);
     }
 
     fn drawFrame(self: *Self) !void {
         _ = try self.device.waitForFences(&.{self.draw_fences[self.frame_index]}, .true, std.math.maxInt(u64));
 
-        const aquire_result = self.device.acquireNextImageKHR(self.swapchain, std.math.maxInt(u64), self.present_complete_semas[self.frame_index], .null_handle) catch |err| {
+        const aquire_result = self.device.acquireNextImageKHR(self.swapchain, std.math.maxInt(u64), self.present_complete_semas[self.frame_index], .null) catch |err| {
             if (err == error.OutOfDateKHR) {
                 try self.recreateSwapchain();
                 return;
@@ -1739,14 +1753,14 @@ pub const HelloTriangleApp = struct {
 
         try self.updateUniformBuffer(self.frame_index);
 
-        const wait_destination_stage_mask = vk.PipelineStageFlags{ .color_attachment_output_bit = true };
+        const wait_destination_stage_mask = vk.PipelineStageFlags{ .color_attachment_output = true };
 
         const submit_info = vk.SubmitInfo{
             .wait_semaphore_count = 1,
             .p_wait_semaphores = &.{self.present_complete_semas[self.frame_index]},
             .p_wait_dst_stage_mask = &.{wait_destination_stage_mask},
             .command_buffer_count = 1,
-            .p_command_buffers = &.{self.command_buffers[self.frame_index]},
+            .p_command_buffers = &.{self.command_buffer_proxies[self.frame_index].handle},
             .signal_semaphore_count = 1,
             .p_signal_semaphores = &.{self.render_finished_semas[aquire_result.image_index]},
         };
@@ -1879,10 +1893,10 @@ pub const HelloTriangleApp = struct {
         errdefer extensions.deinit(self.allocator);
 
         if (use_validation) {
-            try extensions.append(self.allocator, vk.extensions.ext_debug_utils.name);
+            try extensions.append(self.allocator, vk.instance_extensions.ext_debug_utils.name);
         }
 
-        try extensions.append(self.allocator, vk.extensions.khr_portability_enumeration.name);
+        try extensions.append(self.allocator, vk.instance_extensions.khr_portability_enumeration.name);
 
         const glfw_extentions = try glfw.getRequiredInstanceExtensions();
         try extensions.appendSlice(self.allocator, glfw_extentions);
@@ -1983,7 +1997,7 @@ pub const HelloTriangleApp = struct {
 
                 const supports_surface = self.instance.getPhysicalDeviceSurfaceSupportKHR(physical_device, family_index, self.surface) catch .false;
 
-                if (queue_family.queue_flags.graphics_bit and supports_surface == .true) {
+                if (queue_family.queue_flags.graphics and supports_surface == .true) {
                     break :blk true;
                 }
             } else {
@@ -1991,7 +2005,7 @@ pub const HelloTriangleApp = struct {
             }
         };
 
-        const device_extensions = [_][*:0]const u8{vk.extensions.khr_swapchain.name};
+        const device_extensions = [_][*:0]const u8{vk.device_extensions.khr_swapchain.name};
 
         const device_extension_properties = try self.instance.enumerateDeviceExtensionPropertiesAlloc(physical_device, null, self.allocator);
         defer self.allocator.free(device_extension_properties);
@@ -2078,7 +2092,7 @@ pub const HelloTriangleApp = struct {
             self.device.destroyFence(self.draw_fences[i], null);
         }
 
-        self.device.freeCommandBuffers(self.command_pool, @ptrCast(&self.command_buffers));
+        self.device.freeCommandBuffers(self.command_pool, &self.command_buffers);
 
         self.device.destroyDescriptorPool(self.descriptor_pool, null);
 
@@ -2197,14 +2211,14 @@ const VulkanLoaderState = struct {
 };
 var vk_loader: VulkanLoaderState = .{};
 
-fn getInstanceProcAddress(instance: vk.Instance, procname: [*:0]const u8) vk.PfnVoidFunction {
+fn getInstanceProcAddress(instance: ?vk.Instance, procname: [*:0]const u8) vk.PfnVoidFunction {
     const procname_slice: []const u8 = std.mem.span(procname);
 
     if (std.mem.eql(u8, procname_slice, "vkGetInstanceProcAddr")) {
-        return @ptrCast(vk_loader.getInstanceProcAddress);
+        return @ptrCast(vk_loader.getInstanceProcAddress.?);
     }
 
-    const proc: vk.PfnVoidFunction = @ptrCast(vk_loader.getInstanceProcAddress.?(instance, procname));
+    const proc: vk.PfnVoidFunction = vk_loader.getInstanceProcAddress.?(instance, procname);
     return proc orelse @ptrCast(std.c.dlsym(vk_loader.handle, procname));
 }
 
@@ -2217,13 +2231,13 @@ fn debugUtilsMessengerCallback(
     const default: [*:0]const u8 = "Unrecognized validation layer message";
     const msg = (if (callback_data) |cb| cb.p_message else null) orelse default;
     const id_name = (if (callback_data) |cb| cb.p_message_id_name else null) orelse default;
-    const type_str = if (msg_type.general_bit_ext) "general" else if (msg_type.validation_bit_ext) "validation" else if (msg_type.performance_bit_ext) "performance" else if (msg_type.device_address_binding_bit_ext) "device addr" else "unknown";
+    const type_str = if (msg_type.general_ext) "general" else if (msg_type.validation_ext) "validation" else if (msg_type.performance_ext) "performance" else if (msg_type.device_address_binding_ext) "device addr" else "unknown";
     const log = std.log.scoped(.vulkan);
     switch (severity) {
-        .{ .error_bit_ext = true } => log.err("[{s}, {s}] Message \n{s}", .{ type_str, id_name, msg }),
-        .{ .warning_bit_ext = true } => log.warn("[{s}, {s}] Message \n{s}", .{ type_str, id_name, msg }),
-        .{ .info_bit_ext = true } => log.info("[{s}, {s}] Message \n{s}", .{ type_str, id_name, msg }),
-        .{ .verbose_bit_ext = true } => log.debug("[{s}, {s}] Message \n{s}", .{ type_str, id_name, msg }),
+        .{ .error_ext = true } => log.err("[{s}, {s}] Message \n{s}", .{ type_str, id_name, msg }),
+        .{ .warning_ext = true } => log.warn("[{s}, {s}] Message \n{s}", .{ type_str, id_name, msg }),
+        .{ .info_ext = true } => log.info("[{s}, {s}] Message \n{s}", .{ type_str, id_name, msg }),
+        .{ .verbose_ext = true } => log.debug("[{s}, {s}] Message \n{s}", .{ type_str, id_name, msg }),
         else => log.info("[{s}, {s}] Message \n{s}", .{ type_str, id_name, msg }),
     }
 
@@ -2237,7 +2251,7 @@ fn debugUtilsMessengerCallback(
         }
     }
 
-    if (severity.error_bit_ext and !std.mem.eql(u8, std.mem.span(id_name), "Loader Message")) {
+    if (severity.error_ext and !std.mem.eql(u8, std.mem.span(id_name), "Loader Message")) {
         @panic("vulkan error");
     }
 

@@ -69,15 +69,18 @@ pub fn build(b: *std.Build) void {
     }).module("vulkan-zig");
     exe.root_module.addImport("vulkan", vulkan);
 
-    const zglfw = b.dependency("zglfw", .{
+    const zglfw = b.addModule("glfw", .{
+        .root_source_file = b.path("src/glfw.zig"),
         .target = target,
         .optimize = optimize,
-        .import_vulkan = true,
+        .imports = &.{.{
+            .name = "vulkan",
+            .module = vulkan,
+        }},
     });
 
-    const zglfw_mod = zglfw.module("root");
-    zglfw_mod.addImport("vulkan", vulkan);
-    exe.root_module.addImport("glfw", zglfw_mod);
+    zglfw.addImport("vulkan", vulkan);
+    exe.root_module.addImport("glfw", zglfw);
 
     if (target.result.os.tag != .emscripten) {
         const glfw = b.dependency("glfw", .{
