@@ -18,6 +18,12 @@ pub fn build(b: *std.Build) void {
     }).module("vulkan-zig");
     exe.root_module.addImport("vulkan", vulkan);
 
+    const glfw = b.dependency("glfw", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    exe.root_module.linkLibrary(glfw.artifact("glfw"));
+
     b.installArtifact(exe);
 
     const run_step = b.step("run", "Run the app");

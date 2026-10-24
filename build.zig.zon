@@ -12,6 +12,10 @@
             .url = "git+https://github.com/KhronosGroup/Vulkan-Headers#73814d006638aa00bd553215b054f0f02e457e22",
             .hash = "N-V-__8AAFOXiQJm2niapwlfcDuQxKKSbS6BJkr-Yud5uZGS",
         },
+        .glfw = .{
+            .url = "git+https://github.com/allyourcodebase/glfw#74b53d74a79f66af4e0c620dd37a38796f015770",
+            .hash = "glfw-0.0.0-R5AeUroIGgByZTBiH9I-eE2y7IQ5H3Vmqi9_67OFLOZ2",
+        },
     },
     .paths = .{
         "build.zig",

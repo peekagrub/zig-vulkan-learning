@@ -1,0 +1,125 @@
+const std = @import("std");
+const vk = @import("vulkan");
+
+pub fn StructureChain(StructureFields: type) type {
+    const type_info = @typeInfo(StructureFields);
+
+    if (type_info != .@"struct") {
+        @compileError(@typeName(StructureFields) ++ " has to be a struct, got a " ++ @tagName(type_info));
+    }
+
+    const fields = type_info.@"struct".fields;
+
+    if (fields.len < 1) {
+        @compileError(@typeName(StructureFields) ++ " has to have at least one field");
+    }
+
+    comptime var field_names: [fields.len][]const u8 = @splat("");
+
+    comptime var field_types: [fields.len]type = @splat(void);
+
+    const Attributes = std.builtin.Type.StructField.Attributes;
+
+    comptime var field_attrs: [fields.len]Attributes = @splat(.{});
+
+    for (fields, 0..) |field, i| {
+        const field_info = @typeInfo(field.type);
+
+        if (field_info != .@"struct") {
+            @compileError("Field '" ++ field.name ++ "' has to be a struct, got a " ++ @tagName(field_info));
+        } else if (!@hasField(field.type, "p_next")) {
+            @compileError("Field '" ++ field.name ++ "' has to have a p_next field");
+        } else if (@FieldType(field.type, "p_next") != ?*anyopaque and @FieldType(field.type, "p_next") != ?*const anyopaque) {
+            @compileError("Field '" ++ field.name ++ "' has to have a p_next of type '?*anyopaque' or '?*const anyopaque, found '" ++ @typeName(@FieldType(field.type, "p_next")) ++ "'");
+        }
+
+        field_names[i] = field.name;
+        field_types[i] = field.type;
+        field_attrs[i] = Attributes{
+            .@"comptime" = false,
+            .@"align" = field.alignment,
+            .default_value_ptr = field.default_value_ptr,
+        };
+    }
+
+    const ChainFields = @Struct(.auto, null, &field_names, &field_types, &field_attrs);
+    return struct {
+        const Self = @This();
+        var instance: Self = .{};
+
+        fields: ChainFields = .{},
+
+        pub fn init() *Self {
+            instance = .{};
+
+            inline for (fields, 0..) |field, i| {
+                if (i < fields.len - 1) {
+                    @field(instance.fields, field.name).p_next = &@field(instance.fields, fields[i + 1].name);
+                }
+            }
+
+            return &instance;
+        }
+
+        pub fn get(self: *Self, FieldType: type) *FieldType {
+            inline for (fields) |field| {
+                if (field.type == FieldType) {
+                    return &@field(self.fields, field.name);
+                }
+            } else {
+                @compileError("Couldn't find a field of type '" ++ @typeName(FieldType) ++ "'");
+            }
+        }
+
+        pub fn head(self: *Self) *fields[0].type {
+            return self.get(fields[0].type);
+        }
+    };
+}
+
+pub fn chain_structures(structures: anytype) void {
+    const T = @TypeOf(structures);
+    const type_info = @typeInfo(T);
+
+    if (type_info != .pointer) {
+        @compileError(@typeName(T) ++ " has to be a pointer to a struct, got a " ++ @tagName(type_info));
+    }
+
+    const Child = type_info.pointer.child;
+    const child_info = @typeInfo(Child);
+
+    if (child_info != .@"struct") {
+        @compileError(@typeName(T) ++ " has to be a struct, got a " ++ @tagName(child_info));
+    }
+
+    const child_struct = child_info.@"struct";
+
+    comptime var i: usize = child_struct.field_types.len;
+    if (i < 1) {
+        @compileError(@typeName(Child) ++ " has to have at least one field");
+    }
+
+    var prev: ?*anyopaque = null;
+    inline while (i > 0) {
+        i -= 1;
+
+        const field_type = child_struct.field_types[i];
+        const field_name = child_struct.field_names[i];
+        const field_info = @typeInfo(field_type);
+
+        if (field_info != .@"struct") {
+            @compileError("Field '" ++ field_name ++ "' has to be a struct, got a " ++ @tagName(field_info));
+        } else if (!@hasField(field_type, "p_next")) {
+            @compileError("Field '" ++ field_name ++ "' has to have a p_next field");
+        } else if (@FieldType(field_type, "p_next") != ?*anyopaque and
+            @FieldType(field_type, "p_next") != ?*const anyopaque)
+        {
+            @compileError("Field '" ++ field_name ++
+                "' has to have a p_next of type '?*anyopaque' or '?*const anyopaque, found '" ++
+                @typeName(@FieldType(field_type, "p_next")) ++ "'");
+        }
+
+        @field(structures, field_name).p_next = prev;
+        prev = &@field(structures, field_name);
+    }
+}
