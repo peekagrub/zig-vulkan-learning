@@ -123,3 +123,32 @@ pub fn chain_structures(structures: anytype) void {
         prev = &@field(structures, field_name);
     }
 }
+
+pub fn chain_tuple(tuple: anytype) void {
+    const T = @TypeOf(tuple);
+    const type_info = @typeInfo(T);
+
+    if (type_info != .pointer) {
+        @compileError(@typeName(T) ++ " has to be a pointer to a struct, got a " ++ @tagName(type_info));
+    }
+
+    const Child = type_info.pointer.child;
+    const child_info = @typeInfo(Child);
+
+    if (child_info != .@"struct") {
+        @compileError(@typeName(T) ++ " has to be a struct, got a " ++ @tagName(child_info));
+    }
+
+    comptime var i: usize = tuple.len;
+    if (i < 1) {
+        @compileError(@typeName(Child) ++ " has to have at least one field");
+    }
+
+    var prev: ?*anyopaque = null;
+    inline while (i > 0) {
+        i -= 1;
+
+        tuple[i].p_next = prev;
+        prev = &tuple[i];
+    }
+}

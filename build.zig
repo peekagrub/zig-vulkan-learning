@@ -15,6 +15,8 @@ pub fn build(b: *std.Build) void {
 
     const vulkan = b.dependency("vulkan", .{
         .registry = b.dependency("vulkan_headers", .{}).path("registry/vk.xml"),
+        .target = b.resolveTargetQuery(.{}),
+        .optimize = .fast,
     }).module("vulkan-zig");
     exe.root_module.addImport("vulkan", vulkan);
 
