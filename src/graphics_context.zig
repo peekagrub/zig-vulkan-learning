@@ -4,6 +4,7 @@ const vk = @import("vulkan");
 
 const glfw = @import("glfw.zig");
 const util = @import("util.zig");
+const swapchain = @import("swapchain.zig");
 
 const debug = builtin.mode == .debug;
 
@@ -21,8 +22,6 @@ pub const GraphicsContext = struct {
     gpa: Allocator,
     heap: *ArenaAllocator,
     io: Io,
-
-    window: *glfw.Window = undefined,
 
     vkb: vk.BaseWrapper = undefined,
 
@@ -42,7 +41,10 @@ pub const GraphicsContext = struct {
     graphics_queue: vk.QueueProxy = undefined,
     transfer_queue: ?vk.QueueProxy = null,
 
-    pub fn init(gpa: Allocator, temp: Allocator, io: Io) !Self {
+    pipeline: vk.Pipeline = .null,
+    pipeline_layout: vk.PipelineLayout = .null,
+
+    pub fn init(window: *glfw.Window, gpa: Allocator, temp: Allocator, io: Io) !Self {
         const heap = try gpa.create(ArenaAllocator);
         errdefer gpa.destroy(heap);
 
@@ -55,10 +57,7 @@ pub const GraphicsContext = struct {
             .io = io,
         };
 
-        try self.initGlfw();
-        errdefer self.deinitGlfw();
-
-        try self.initVulkan();
+        try self.initVulkan(window);
         errdefer self.deinitVulkan();
 
         return self;
@@ -66,49 +65,12 @@ pub const GraphicsContext = struct {
 
     pub fn deinit(self: *const Self) void {
         self.deinitVulkan();
-        self.deinitGlfw();
 
         self.heap.deinit();
         self.gpa.destroy(self.heap);
     }
 
-    pub fn getFramebufferExtent(self: *const Self) vk.Extent2D {
-        const width, const height = self.window.getFramebufferSize();
-
-        return vk.Extent2D{
-            .width = @intCast(width),
-            .height = @intCast(height),
-        };
-    }
-
-    fn initGlfw(self: *Self) glfw.Error!void {
-        glfw.init() catch |err| {
-            glfwErrorLog(err, true, "glfwInit error: {s} with description: {s}");
-            return err;
-        };
-        errdefer glfw.terminate();
-
-        if (!glfw.vulkanSupported()) {
-            const err = glfw.Error.APIUnavailable;
-            glfwErrorLog(err, false, "glfwVulkanSupported error: {s}");
-        }
-
-        glfw.windowHint(.client_api, .no_api);
-        glfw.windowHint(.resizable, false);
-
-        self.window = glfw.Window.create(800, 600, "Vulkan App", null, null) catch |err| {
-            glfwErrorLog(err, true, "glfwCreateWindow error: {s} with description: {s}");
-            return err;
-        };
-        errdefer self.window.destroy();
-    }
-
-    fn deinitGlfw(self: *const Self) void {
-        self.window.destroy();
-        glfw.terminate();
-    }
-
-    fn initVulkan(self: *Self) !void {
+    fn initVulkan(self: *Self, window: *glfw.Window) !void {
         const allocator = self.gpa;
 
         try self.createInstance();
@@ -119,7 +81,7 @@ pub const GraphicsContext = struct {
             allocator.destroy(self.instance.wrapper);
         }
 
-        try self.createSurface();
+        try self.createSurface(window);
         errdefer self.instance.destroySurfaceKHR(self.surface, null);
 
         try self.pickPhysicalDevice();
@@ -128,6 +90,12 @@ pub const GraphicsContext = struct {
         errdefer {
             self.device.destroyDevice(null);
             allocator.destroy(self.device.wrapper);
+        }
+
+        try self.createGraphicsPipeline();
+        errdefer {
+            self.device.destroyPipeline(self.pipeline, null);
+            self.device.destroyPipelineLayout(self.pipeline_layout, null);
         }
     }
 
@@ -226,7 +194,7 @@ pub const GraphicsContext = struct {
                 const version: vk.Version = @fromBackingInt(ext.spec_version);
                 log.debug(
                     "Instance extension: '{s}', version: {d}.{d}.{d}",
-                    .{ ext.extension_name, version.major, version.minor, version.patch },
+                    .{ std.mem.sliceTo(&ext.extension_name, 0), version.major, version.minor, version.patch },
                 );
             }
 
@@ -253,8 +221,8 @@ pub const GraphicsContext = struct {
         return extensions.items;
     }
 
-    fn createSurface(self: *Self) !void {
-        try glfw.createWindowSurface(self.instance.handle, self.window, null, &self.surface);
+    fn createSurface(self: *Self, window: *glfw.Window) !void {
+        try glfw.createWindowSurface(self.instance.handle, window, null, &self.surface);
     }
 
     fn pickPhysicalDevice(self: *Self) !void {
@@ -304,6 +272,7 @@ pub const GraphicsContext = struct {
         const DeviceCreationChain = struct {
             vk.DeviceCreateInfo,
             vk.PhysicalDeviceFeatures2,
+            vk.PhysicalDeviceVulkan11Features,
             vk.PhysicalDeviceVulkan13Features,
             vk.PhysicalDeviceExtendedDynamicStateFeaturesEXT,
         };
@@ -320,6 +289,9 @@ pub const GraphicsContext = struct {
                     .sample_rate_shading = if (self.has_sample_rate_shading) .true else .false,
                     .sampler_anisotropy = if (self.has_anisotropy) .true else .false,
                 },
+            },
+            .{
+                .shader_draw_parameters = .true,
             },
             .{
                 .synchronization_2 = .true,
@@ -361,6 +333,168 @@ pub const GraphicsContext = struct {
         }
     }
 
+    fn createGraphicsPipeline(self: *Self) !void {
+        const allocator = self.heap.allocator();
+        defer _ = self.heap.reset(.retain_capacity);
+
+        const shader_bytes: []const u8 = if (debug)
+            try Io.Dir.readFileAlloc(Io.Dir.cwd(), self.io, "shaders/slang.spv", allocator, .unlimited)
+        else
+            @embedFile("shader");
+
+        const shader_module = try self.device.createShaderModule(&vk.ShaderModuleCreateInfo{
+            .code_size = shader_bytes.len,
+            .p_code = @ptrCast(@alignCast(shader_bytes.ptr)),
+        }, null);
+        defer self.device.destroyShaderModule(shader_module, null);
+
+        const shader_stages: []const vk.PipelineShaderStageCreateInfo = &.{ .{
+            .stage = .{ .vertex = true },
+            .module = shader_module,
+            .p_name = "vertMain",
+        }, .{
+            .stage = .{ .fragment = true },
+            .module = shader_module,
+            .p_name = "fragMain",
+        } };
+
+        const vertex_input_state = vk.PipelineVertexInputStateCreateInfo{};
+
+        const input_assembly_state = vk.PipelineInputAssemblyStateCreateInfo{
+            .topology = .triangle_list,
+            .primitive_restart_enable = .false,
+        };
+
+        const viewport_state = vk.PipelineViewportStateCreateInfo{
+            .viewport_count = 1,
+            .scissor_count = 1,
+        };
+
+        const rasterization_state = vk.PipelineRasterizationStateCreateInfo{
+            .depth_clamp_enable = .false,
+            .rasterizer_discard_enable = .false,
+            .polygon_mode = .fill,
+            .cull_mode = .{},
+            .front_face = .clockwise,
+            .depth_bias_enable = .false,
+            .depth_bias_constant_factor = 0,
+            .depth_bias_clamp = 0,
+            .depth_bias_slope_factor = 0,
+            .line_width = 1,
+        };
+
+        const multisampling_state = vk.PipelineMultisampleStateCreateInfo{
+            .rasterization_samples = .{ .@"1" = true },
+            .sample_shading_enable = .false,
+            .min_sample_shading = 0,
+            .p_sample_mask = null,
+            .alpha_to_coverage_enable = .false,
+            .alpha_to_one_enable = .false,
+        };
+
+        const depth_stencil_state = vk.PipelineDepthStencilStateCreateInfo{
+            .depth_test_enable = .false,
+            .depth_write_enable = .false,
+            .depth_compare_op = .never,
+            .depth_bounds_test_enable = .false,
+            .stencil_test_enable = .false,
+            .front = .{
+                .fail_op = .zero,
+                .pass_op = .zero,
+                .depth_fail_op = .zero,
+                .compare_op = .never,
+                .compare_mask = 0,
+                .write_mask = 0,
+                .reference = 0,
+            },
+            .back = .{
+                .fail_op = .zero,
+                .pass_op = .zero,
+                .depth_fail_op = .zero,
+                .compare_op = .never,
+                .compare_mask = 0,
+                .write_mask = 0,
+                .reference = 0,
+            },
+            .min_depth_bounds = 0,
+            .max_depth_bounds = 0,
+        };
+
+        const color_attachments: []const vk.PipelineColorBlendAttachmentState = &.{.{
+            .blend_enable = .false,
+            .src_color_blend_factor = .zero,
+            .dst_color_blend_factor = .zero,
+            .color_blend_op = .add,
+            .src_alpha_blend_factor = .zero,
+            .dst_alpha_blend_factor = .zero,
+            .alpha_blend_op = .add,
+            .color_write_mask = .{ .r = true, .g = true, .b = true, .a = true },
+        }};
+
+        const color_blend_state = vk.PipelineColorBlendStateCreateInfo{
+            .logic_op_enable = .false,
+            .logic_op = .no_op,
+            .attachment_count = @intCast(color_attachments.len),
+            .p_attachments = color_attachments.ptr,
+            .blend_constants = [_]f32{ 0, 0, 0, 0 },
+        };
+
+        const dynamic_states: []const vk.DynamicState = &.{
+            .viewport, .scissor,
+        };
+        const dynamic_state = vk.PipelineDynamicStateCreateInfo{
+            .dynamic_state_count = @intCast(dynamic_states.len),
+            .p_dynamic_states = dynamic_states.ptr,
+        };
+
+        self.pipeline_layout = try self.device.createPipelineLayout(&vk.PipelineLayoutCreateInfo{}, null);
+
+        const GraphicsPipelineCreateChain = struct {
+            vk.GraphicsPipelineCreateInfo,
+            vk.PipelineRenderingCreateInfo,
+        };
+
+        const surface_format = try swapchain.findSurfaceFormat(
+            self.instance,
+            self.physical_device,
+            self.surface,
+            self.heap.allocator(),
+        );
+
+        var graphics_pipeline_create_info = GraphicsPipelineCreateChain{
+            vk.GraphicsPipelineCreateInfo{
+                .stage_count = @intCast(shader_stages.len),
+                .p_stages = shader_stages.ptr,
+                .p_vertex_input_state = &vertex_input_state,
+                .p_input_assembly_state = &input_assembly_state,
+                .p_viewport_state = &viewport_state,
+                .p_rasterization_state = &rasterization_state,
+                .p_multisample_state = &multisampling_state,
+                .p_depth_stencil_state = &depth_stencil_state,
+                .p_color_blend_state = &color_blend_state,
+                .p_dynamic_state = &dynamic_state,
+                .layout = self.pipeline_layout,
+                .subpass = 0,
+                .base_pipeline_index = 0,
+            },
+            vk.PipelineRenderingCreateInfo{
+                .view_mask = 0,
+                .color_attachment_count = 1,
+                .p_color_attachment_formats = &.{surface_format.format},
+                .depth_attachment_format = .undefined,
+                .stencil_attachment_format = .undefined,
+            },
+        };
+        util.chain_tuple(&graphics_pipeline_create_info);
+
+        _ = try self.device.createGraphicsPipelines(
+            .null,
+            &.{graphics_pipeline_create_info.@"0"},
+            null,
+            @ptrCast(&self.pipeline),
+        );
+    }
+
     fn getRequiredLayers(self: *const Self) ![][*:0]const u8 {
         const allocator = self.heap.allocator();
 
@@ -378,7 +512,7 @@ pub const GraphicsContext = struct {
                 const version: vk.Version = @fromBackingInt(layer.spec_version);
                 log.debug(
                     "Instance layer: '{s}', version: {d}.{d}.{d}",
-                    .{ layer.layer_name, version.major, version.minor, version.patch },
+                    .{ std.mem.sliceTo(&layer.layer_name, 0), version.major, version.minor, version.patch },
                 );
             }
 
@@ -521,6 +655,7 @@ pub const GraphicsContext = struct {
 
         const PhysicalDeviceFeatureChain = struct {
             vk.PhysicalDeviceFeatures2,
+            vk.PhysicalDeviceVulkan11Features,
             vk.PhysicalDeviceVulkan13Features,
             vk.PhysicalDeviceExtendedDynamicStateFeaturesEXT,
         };
@@ -529,15 +664,17 @@ pub const GraphicsContext = struct {
             .{ .features = undefined },
             .{},
             .{},
+            .{},
         };
         util.chain_tuple(&feature_chain);
 
         self.instance.getPhysicalDeviceFeatures2(physical_device, &feature_chain.@"0");
-        const base, const vulkan_1_3, const dynamic_state = feature_chain;
+        const base, const vulkan_11, const vulkan_13, const dynamic_state = feature_chain;
 
         const supports_required_features =
-            vulkan_1_3.dynamic_rendering == .true and
-            vulkan_1_3.synchronization_2 == .true and
+            vulkan_11.shader_draw_parameters == .true and
+            vulkan_13.dynamic_rendering == .true and
+            vulkan_13.synchronization_2 == .true and
             dynamic_state.extended_dynamic_state == .true;
         if (!supports_required_features) {
             log.debug("Does not support required features", .{});
@@ -642,6 +779,9 @@ pub const GraphicsContext = struct {
     }
 
     fn deinitVulkan(self: *const Self) void {
+        self.device.destroyPipeline(self.pipeline, null);
+        self.device.destroyPipelineLayout(self.pipeline_layout, null);
+
         self.device.destroyDevice(null);
         self.gpa.destroy(self.device.wrapper);
 
@@ -653,23 +793,6 @@ pub const GraphicsContext = struct {
         self.gpa.destroy(self.instance.wrapper);
     }
 };
-
-fn glfwErrorLog(err: glfw.Error, comptime include_desc: bool, comptime format: []const u8) void {
-    if (include_desc) {
-        var desc: ?[:0]const u8 = undefined;
-        glfw.maybeErrorString(&desc) catch {};
-
-        log.err(
-            format,
-            .{ @errorName(err), if (desc) |s| s else "" },
-        );
-    } else {
-        log.err(
-            format,
-            .{@errorName(err)},
-        );
-    }
-}
 
 fn debugMessageCallBack(
     message_severity: vk.DebugUtilsMessageSeverityFlagsEXT,

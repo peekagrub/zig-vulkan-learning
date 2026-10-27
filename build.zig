@@ -26,12 +26,44 @@ pub fn build(b: *std.Build) void {
     });
     exe.root_module.linkLibrary(glfw.artifact("glfw"));
 
+    compileShaders(b, exe.root_module, optimize != .debug);
+
     b.installArtifact(exe);
 
     const run_step = b.step("run", "Run the app");
 
     const run_cmd = b.addRunArtifact(exe);
+    run_cmd.setCwd(b.path("zig-out/bin"));
     run_step.dependOn(&run_cmd.step);
 
     run_cmd.step.dependOn(b.getInstallStep());
+}
+
+fn compileShaders(b: *std.Build, module: *std.Build.Module, embed: bool) void {
+    const shader_cmd = b.addSystemCommand(&.{
+        "slangc",
+        "-target",
+        "spirv",
+        "-profile",
+        "spirv_1_4",
+        "-emit-spirv-directly",
+        "-fvk-use-entrypoint-name",
+        "-entry",
+        "vertMain",
+        "-entry",
+        "fragMain",
+        "-o",
+    });
+    const shader_spriv = shader_cmd.addOutputFileArg("slang.spv");
+    shader_cmd.addFileArg(b.path("src/shaders/shader.slang"));
+
+    if (embed) {
+        module.addAnonymousImport("shader", .{
+            .root_source_file = shader_spriv,
+        });
+    } else {
+        const install = b.addInstallBinFile(shader_spriv, "shaders/slang.spv");
+        install.step.dependOn(&shader_cmd.step);
+        b.getInstallStep().dependOn(&install.step);
+    }
 }

@@ -33,13 +33,19 @@ pub const Swapchain = struct {
         device: vk.DeviceProxy,
         physical_device: vk.PhysicalDevice,
         surface: vk.SurfaceKHR,
-        window_extent: vk.Extent2D,
+        window_dims: struct { u32, u32 },
         queue_allocation: QueueAllocation,
         gpa: Allocator,
         temp: Allocator,
     ) !Self {
         const heap = try gpa.create(ArenaAllocator);
         errdefer gpa.destroy(heap);
+
+        const width, const height = window_dims;
+        const window_extent = vk.Extent2D{
+            .width = width,
+            .height = height,
+        };
 
         heap.* = .init(temp);
         errdefer heap.deinit();
@@ -57,8 +63,21 @@ pub const Swapchain = struct {
             .queue_families = queue_families,
         };
 
-        try self.findSurfaceFormat();
-        try self.findSurfacePresentMode();
+        self.surface_format = try findSurfaceFormat(
+            instance,
+            physical_device,
+            surface,
+            heap.allocator(),
+        );
+        _ = heap.reset(.retain_capacity);
+
+        self.surface_present_mode = try findSurfacePresentMode(
+            instance,
+            physical_device,
+            surface,
+            heap.allocator(),
+        );
+        _ = heap.reset(.retain_capacity);
 
         try self.initRecycle(window_extent);
         errdefer {
@@ -170,89 +189,91 @@ pub const Swapchain = struct {
             i += 1;
         }
     }
-
-    fn findSurfaceFormat(self: *Self) !void {
-        const allocator = self.heap.allocator();
-        defer _ = self.heap.reset(.free_all);
-
-        const preferred_formats = vk.SurfaceFormatKHR{
-            .format = .b8g8r8_srgb,
-            .color_space = .srgb_nonlinear_khr,
-        };
-
-        const surface_info: vk.PhysicalDeviceSurfaceInfo2KHR = .{
-            .surface = self.surface,
-        };
-        var formats = try allocator.alloc(vk.SurfaceFormat2KHR, 0);
-        var count: u32 = 0;
-        var result = vk.Result.incomplete;
-        while (result == .incomplete) {
-            _ = try self.instance.getPhysicalDeviceSurfaceFormats2KHR(
-                self.physical_device,
-                &surface_info,
-                &count,
-                null,
-            );
-            formats = try allocator.realloc(formats, count);
-            @memset(formats, vk.SurfaceFormat2KHR{ .surface_format = undefined });
-            result = try self.instance.getPhysicalDeviceSurfaceFormats2KHR(
-                self.physical_device,
-                &surface_info,
-                &count,
-                formats.ptr,
-            );
-        }
-
-        for (formats) |format| {
-            if (format.surface_format.format == preferred_formats.format and
-                format.surface_format.color_space == preferred_formats.color_space)
-            {
-                self.surface_format = format.surface_format;
-                break;
-            }
-        } else {
-            self.surface_format = formats[0].surface_format;
-        }
-    }
-
-    fn findSurfacePresentMode(self: *Self) !void {
-        const allocator = self.heap.allocator();
-        defer _ = self.heap.reset(.retain_capacity);
-
-        const present_modes = try self.instance.getPhysicalDeviceSurfacePresentModesAllocKHR(
-            self.physical_device,
-            self.surface,
-            allocator,
-        );
-
-        for (present_modes) |mode| {
-            if (mode == .mailbox_khr) {
-                self.surface_present_mode = .mailbox_khr;
-                break;
-            }
-        } else {
-            self.surface_present_mode = .fifo_khr;
-        }
-    }
-
-    fn getSurfaceExtent(capabilities: vk.SurfaceCapabilitiesKHR, window_extent: vk.Extent2D) vk.Extent2D {
-        if (capabilities.current_extent.width == 0xffff_ffff and
-            capabilities.current_extent.width == 0xffff_ffff)
-        {
-            return window_extent;
-        } else {
-            return vk.Extent2D{
-                .width = std.math.clamp(
-                    window_extent.width,
-                    capabilities.min_image_extent.width,
-                    capabilities.max_image_extent.width,
-                ),
-                .height = std.math.clamp(
-                    window_extent.height,
-                    capabilities.min_image_extent.height,
-                    capabilities.max_image_extent.height,
-                ),
-            };
-        }
-    }
 };
+
+pub fn findSurfaceFormat(
+    instance: vk.InstanceProxy,
+    physical_device: vk.PhysicalDevice,
+    surface: vk.SurfaceKHR,
+    allocator: Allocator,
+) !vk.SurfaceFormatKHR {
+    const preferred_formats = vk.SurfaceFormatKHR{
+        .format = .b8g8r8_srgb,
+        .color_space = .srgb_nonlinear_khr,
+    };
+
+    const surface_info: vk.PhysicalDeviceSurfaceInfo2KHR = .{
+        .surface = surface,
+    };
+    var formats = try allocator.alloc(vk.SurfaceFormat2KHR, 0);
+    var count: u32 = 0;
+    var result = vk.Result.incomplete;
+    while (result == .incomplete) {
+        _ = try instance.getPhysicalDeviceSurfaceFormats2KHR(
+            physical_device,
+            &surface_info,
+            &count,
+            null,
+        );
+        formats = try allocator.realloc(formats, count);
+        @memset(formats, vk.SurfaceFormat2KHR{ .surface_format = undefined });
+        result = try instance.getPhysicalDeviceSurfaceFormats2KHR(
+            physical_device,
+            &surface_info,
+            &count,
+            formats.ptr,
+        );
+    }
+
+    for (formats) |format| {
+        if (format.surface_format.format == preferred_formats.format and
+            format.surface_format.color_space == preferred_formats.color_space)
+        {
+            return format.surface_format;
+        }
+    } else {
+        return formats[0].surface_format;
+    }
+}
+
+pub fn findSurfacePresentMode(
+    instance: vk.InstanceProxy,
+    physical_device: vk.PhysicalDevice,
+    surface: vk.SurfaceKHR,
+    allocator: Allocator,
+) !vk.PresentModeKHR {
+    const present_modes = try instance.getPhysicalDeviceSurfacePresentModesAllocKHR(
+        physical_device,
+        surface,
+        allocator,
+    );
+
+    for (present_modes) |mode| {
+        if (mode == .mailbox_khr) {
+            return .mailbox_khr;
+        }
+    } else {
+        return .fifo_khr;
+    }
+}
+
+fn getSurfaceExtent(capabilities: vk.SurfaceCapabilitiesKHR, window_extent: vk.Extent2D) vk.Extent2D {
+    if (capabilities.current_extent.width == 0xffff_ffff and
+        capabilities.current_extent.width == 0xffff_ffff)
+    {
+        return window_extent;
+    } else {
+        return vk.Extent2D{
+            .width = std.math.clamp(
+                window_extent.width,
+                capabilities.min_image_extent.width,
+                capabilities.max_image_extent.width,
+            ),
+            .height = std.math.clamp(
+                window_extent.height,
+                capabilities.min_image_extent.height,
+                capabilities.max_image_extent.height,
+            ),
+        };
+    }
+}
