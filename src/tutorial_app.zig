@@ -18,6 +18,7 @@ pub const max_frames_in_flight = 2;
 pub const TutorialApp = struct {
     const Self = @This();
 
+    io: Io,
     gpa: Allocator,
     heap: *ArenaAllocator,
 
@@ -89,6 +90,7 @@ pub const TutorialApp = struct {
         errdefer sc.deinit();
 
         return Self{
+            .io = io,
             .gpa = gpa,
             .heap = heap,
             .window = window,
@@ -161,11 +163,10 @@ pub const TutorialApp = struct {
     fn runInner(self: *Self) !void {
         log.debug("Beginning rendering", .{});
 
-        while (!self.window.shouldClose()) {
-            defer self.frame_index += 1;
-            const index = self.frame_index % max_frames_in_flight;
-
+        while (!self.window.shouldClose()) : (self.frame_index += 1) {
             glfw.pollEvents();
+
+            const index = self.frame_index % max_frames_in_flight;
 
             _ = try self.gc.device.waitForFences(
                 &.{self.draw_fences[index]},
@@ -255,7 +256,7 @@ pub const TutorialApp = struct {
             .present_src_khr,
             .{ .color_attachment_output = true },
             .{ .color_attachment_write = true },
-            .{ .bottom_of_pipe = true },
+            .{ .color_attachment_output = true },
             .{},
             .{ .color = true },
             1,
