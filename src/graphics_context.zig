@@ -39,10 +39,13 @@ pub const GraphicsContext = struct {
 
     present_queue: vk.QueueProxy = undefined,
     graphics_queue: vk.QueueProxy = undefined,
-    transfer_queue: ?vk.QueueProxy = null,
+    transfer_queue: vk.QueueProxy = undefined,
 
     pipeline: vk.Pipeline = .null,
     pipeline_layout: vk.PipelineLayout = .null,
+
+    graphics_command_pool: vk.CommandPool = .null,
+    transfer_command_pool: vk.CommandPool = .null,
 
     pub fn init(window: *glfw.Window, gpa: Allocator, temp: Allocator, io: Io) !Self {
         const heap = try gpa.create(ArenaAllocator);
@@ -68,6 +71,115 @@ pub const GraphicsContext = struct {
 
         self.heap.deinit();
         self.gpa.destroy(self.heap);
+    }
+
+    pub fn allocGraphicsCommandBuffers(self: *const Self, count: u32) ![]vk.CommandBuffer {
+        const command_buffers = try self.gpa.alloc(vk.CommandBuffer, count);
+        errdefer self.gpa.free(command_buffers);
+
+        log.debug("Requested {d} and got {d} command buffers form alloc", .{ count, command_buffers.len });
+
+        try self.device.allocateCommandBuffers(&vk.CommandBufferAllocateInfo{
+            .command_pool = self.graphics_command_pool,
+            .level = .primary,
+            .command_buffer_count = count,
+        }, command_buffers.ptr);
+
+        return command_buffers;
+    }
+
+    pub fn freeGraphicsCommandBuffers(self: *const Self, command_buffers: []vk.CommandBuffer) void {
+        self.device.freeCommandBuffers(self.graphics_command_pool, command_buffers);
+        self.gpa.free(command_buffers);
+    }
+
+    pub fn submitGraphicsQueue(
+        self: *const Self,
+        command_buffer_info: vk.CommandBufferSubmitInfo,
+        wait_semaphore_info: vk.SemaphoreSubmitInfo,
+        signal_semaphore_info: vk.SemaphoreSubmitInfo,
+        fence: vk.Fence,
+    ) !void {
+        const submit_info = vk.SubmitInfo2{
+            .wait_semaphore_info_count = 1,
+            .p_wait_semaphore_infos = &.{wait_semaphore_info},
+            .command_buffer_info_count = 1,
+            .p_command_buffer_infos = &.{command_buffer_info},
+            .signal_semaphore_info_count = 1,
+            .p_signal_semaphore_infos = &.{signal_semaphore_info},
+        };
+
+        try self.graphics_queue.submit2(&.{submit_info}, fence);
+    }
+
+    pub fn obtainTransportCommand(self: *const Self) !vk.CommandBufferProxy {
+        var command_buffer: vk.CommandBuffer = undefined;
+
+        try self.device.allocateCommandBuffers(&vk.CommandBufferAllocateInfo{
+            .command_pool = self.transfer_command_pool,
+            .level = .primary,
+            .command_buffer_count = 1,
+        }, @ptrCast(&command_buffer));
+
+        return vk.CommandBufferProxy.init(command_buffer, self.device.wrapper);
+    }
+
+    pub fn releaseTransportCommand(self: *const Self, command_buffer: vk.CommandBuffer, fence: vk.Fence) !void {
+        _ = try self.device.waitForFences(&.{fence}, .true, std.math.maxInt(u64));
+        self.device.destroyFence(fence, null);
+        self.device.freeCommandBuffers(self.transfer_command_pool, &.{command_buffer});
+    }
+
+    pub fn submitTransportCommand(self: *const Self, command_buffer: vk.CommandBuffer) !vk.Fence {
+        const submit_fence = try self.device.createFence(&vk.FenceCreateInfo{}, null);
+
+        try self.transfer_queue.submit(&.{vk.SubmitInfo{
+            .command_buffer_count = 1,
+            .p_command_buffers = &.{command_buffer},
+        }}, submit_fence);
+
+        return submit_fence;
+    }
+
+    pub fn transitionImageLayout(
+        _: *const Self,
+        command_buffer: vk.CommandBufferProxy,
+        image: vk.Image,
+        old_layout: vk.ImageLayout,
+        new_layout: vk.ImageLayout,
+        src_stage_mask: vk.PipelineStageFlags2,
+        src_access_mask: vk.AccessFlags2,
+        dst_stage_mask: vk.PipelineStageFlags2,
+        dst_access_mask: vk.AccessFlags2,
+        aspect_flags: vk.ImageAspectFlags,
+        mip_levels: u32,
+        mip_base: u32,
+    ) void {
+        const barrier = vk.ImageMemoryBarrier2{
+            .src_stage_mask = src_stage_mask,
+            .src_access_mask = src_access_mask,
+            .dst_stage_mask = dst_stage_mask,
+            .dst_access_mask = dst_access_mask,
+            .old_layout = old_layout,
+            .new_layout = new_layout,
+            .src_queue_family_index = vk.QUEUE_FAMILY_IGNORED,
+            .dst_queue_family_index = vk.QUEUE_FAMILY_IGNORED,
+            .image = image,
+            .subresource_range = .{
+                .aspect_mask = aspect_flags,
+                .base_mip_level = mip_base,
+                .level_count = mip_levels,
+                .base_array_layer = 0,
+                .layer_count = 1,
+            },
+        };
+
+        const dependency_info = vk.DependencyInfo{
+            .image_memory_barrier_count = 1,
+            .p_image_memory_barriers = &.{barrier},
+        };
+
+        command_buffer.pipelineBarrier2(&dependency_info);
     }
 
     fn initVulkan(self: *Self, window: *glfw.Window) !void {
@@ -96,6 +208,12 @@ pub const GraphicsContext = struct {
         errdefer {
             self.device.destroyPipeline(self.pipeline, null);
             self.device.destroyPipelineLayout(self.pipeline_layout, null);
+        }
+
+        try self.createCommandPools();
+        errdefer {
+            self.device.destroyCommandPool(self.graphics_command_pool, null);
+            self.device.destroyCommandPool(self.transfer_command_pool, null);
         }
     }
 
@@ -126,35 +244,43 @@ pub const GraphicsContext = struct {
             .api_version = @backingInt(version),
         };
 
-        const debug_create_info: ?*const vk.DebugUtilsMessengerCreateInfoEXT = if (debug) &.{
-            .message_severity = .{
-                .verbose_ext = false,
-                .info_ext = false,
-                .warning_ext = true,
-                .error_ext = true,
-            },
-            .message_type = .{
-                .general_ext = true,
-                .validation_ext = true,
-                .performance_ext = true,
-            },
-            .pfn_user_callback = debugMessageCallBack,
-        } else null;
-
         const extensions = try self.getRequiredInstanceExtensions();
-        const layers = self.getRequiredLayers() catch &.{};
+        const layers = self.getRecommendedLayers() catch &.{};
 
-        const create_info = vk.InstanceCreateInfo{
-            .p_next = debug_create_info,
-            .flags = .{ .enumerate_portability_khr = true },
-            .p_application_info = &app_info,
-            .enabled_layer_count = @intCast(layers.len),
-            .pp_enabled_layer_names = layers.ptr,
-            .enabled_extension_count = @intCast(extensions.len),
-            .pp_enabled_extension_names = extensions.ptr,
+        const InstanceCreateChain = struct { vk.InstanceCreateInfo, ?vk.DebugUtilsMessengerCreateInfoEXT };
+        var create_info = InstanceCreateChain{
+            .{
+                .flags = .{ .enumerate_portability_khr = true },
+                .p_application_info = &app_info,
+                .enabled_layer_count = @intCast(layers.len),
+                .pp_enabled_layer_names = layers.ptr,
+                .enabled_extension_count = @intCast(extensions.len),
+                .pp_enabled_extension_names = extensions.ptr,
+            },
+            if (debug) .{
+                .message_severity = .{
+                    .verbose_ext = false,
+                    .info_ext = false,
+                    .warning_ext = true,
+                    .error_ext = true,
+                },
+                .message_type = .{
+                    .general_ext = true,
+                    .validation_ext = true,
+                    .performance_ext = true,
+                },
+                .pfn_user_callback = debugMessageCallBack,
+            } else null,
         };
+        util.chain_tuple(&create_info);
 
-        const instance = try self.vkb.createInstance(&create_info, null);
+        if (debug) {
+            const p_next = @intFromPtr(create_info.@"0".p_next.?);
+            const p_debug = @intFromPtr(&create_info.@"1".?);
+            std.debug.assert(p_next == p_debug);
+        }
+
+        const instance = try self.vkb.createInstance(&create_info.@"0", null);
         const vki = try allocator.create(vk.InstanceWrapper);
         errdefer allocator.destroy(vki);
 
@@ -164,7 +290,7 @@ pub const GraphicsContext = struct {
 
         if (debug) {
             self.debug_Messenger = try self.instance.createDebugUtilsMessengerEXT(
-                debug_create_info.?,
+                &create_info.@"1".?,
                 null,
             );
         }
@@ -264,10 +390,8 @@ pub const GraphicsContext = struct {
     }
 
     fn createLogicalDevice(self: *Self) !void {
-        const allocator = self.heap.allocator();
+        const queues_create_info = try self.queue_allocation.getCreateInfo(self.heap);
         defer _ = self.heap.reset(.retain_capacity);
-
-        const queues_create_info = try self.queue_allocation.getCreateInfo(allocator);
 
         const DeviceCreationChain = struct {
             vk.DeviceCreateInfo,
@@ -324,27 +448,36 @@ pub const GraphicsContext = struct {
         );
         self.graphics_queue = .init(graphics_queue, self.device.wrapper);
 
-        if (self.queue_allocation.transfer_queue) |transfer_queue_info| {
-            const transfer_queue = self.device.getDeviceQueue(
-                transfer_queue_info.family,
-                transfer_queue_info.index,
-            );
-            self.transfer_queue = .init(transfer_queue, self.device.wrapper);
-        }
+        const transfer_queue = self.device.getDeviceQueue(
+            self.queue_allocation.transfer_queue.family,
+            self.queue_allocation.transfer_queue.index,
+        );
+        self.transfer_queue = .init(transfer_queue, self.device.wrapper);
     }
 
     fn createGraphicsPipeline(self: *Self) !void {
         const allocator = self.heap.allocator();
         defer _ = self.heap.reset(.retain_capacity);
 
-        const shader_bytes: []const u8 = if (debug)
-            try Io.Dir.readFileAlloc(Io.Dir.cwd(), self.io, "shaders/slang.spv", allocator, .unlimited)
-        else
-            @embedFile("shader");
+        const shader_bytes: []align(@alignOf(u32)) const u8 =
+            if (debug) blk: {
+                const dir_path = try std.process.executableDirPathAlloc(self.io, allocator);
+                const executable_dir = try Io.Dir.openDirAbsolute(self.io, dir_path, .{ .access_sub_paths = true });
+
+                break :blk try Io.Dir.readFileAllocOptions(
+                    executable_dir,
+                    self.io,
+                    "shaders/slang.spv",
+                    allocator,
+                    .unlimited,
+                    .of(u32),
+                    null,
+                );
+            } else @alignCast(@embedFile("shader"));
 
         const shader_module = try self.device.createShaderModule(&vk.ShaderModuleCreateInfo{
             .code_size = shader_bytes.len,
-            .p_code = @ptrCast(@alignCast(shader_bytes.ptr)),
+            .p_code = @ptrCast(shader_bytes.ptr),
         }, null);
         defer self.device.destroyShaderModule(shader_module, null);
 
@@ -495,7 +628,21 @@ pub const GraphicsContext = struct {
         );
     }
 
-    fn getRequiredLayers(self: *const Self) ![][*:0]const u8 {
+    fn createCommandPools(self: *Self) !void {
+        self.graphics_command_pool = try self.device.createCommandPool(&vk.CommandPoolCreateInfo{
+            .flags = .{ .reset_command_buffer = true },
+            .queue_family_index = self.queue_allocation.graphics_queue.family,
+        }, null);
+        errdefer self.device.destroyCommandPool(self.graphics_command_pool, null);
+
+        self.transfer_command_pool = try self.device.createCommandPool(&vk.CommandPoolCreateInfo{
+            .flags = .{ .transient = true, .reset_command_buffer = true },
+            .queue_family_index = self.queue_allocation.transfer_queue.family,
+        }, null);
+        errdefer self.device.destroyCommandPool(self.transfer_command_pool, null);
+    }
+
+    fn getRecommendedLayers(self: *const Self) ![][*:0]const u8 {
         const allocator = self.heap.allocator();
 
         var layers: std.ArrayList([*:0]const u8) = .empty;
@@ -570,23 +717,26 @@ pub const GraphicsContext = struct {
 
         present_queue: Queue,
         graphics_queue: Queue,
-        transfer_queue: ?Queue,
+        transfer_queue: Queue,
 
         fn score(self: *const QueueAllocation) u32 {
-            return if (self.transfer_queue != null) 120 else 0;
+            _ = self; // autofix
+            return 120;
         }
 
-        fn getCreateInfo(self: *const QueueAllocation, allocator: Allocator) ![]vk.DeviceQueueCreateInfo {
+        fn getCreateInfo(self: *const QueueAllocation, heap: *ArenaAllocator) ![]vk.DeviceQueueCreateInfo {
+            const allocator = heap.allocator();
+
             var queues_creation_info: std.AutoArrayHashMapUnmanaged(u32, vk.DeviceQueueCreateInfo) = .empty;
             try queues_creation_info.ensureTotalCapacity(allocator, 3);
 
-            if (self.transfer_queue) |transfer_queue| {
-                const priorities = try allocator.alloc(f32, transfer_queue.index + 1);
-                priorities[transfer_queue.index] = 0;
+            {
+                const priorities = try allocator.alloc(f32, self.transfer_queue.index + 1);
+                priorities[self.transfer_queue.index] = 0;
 
-                queues_creation_info.putAssumeCapacity(transfer_queue.family, vk.DeviceQueueCreateInfo{
-                    .queue_family_index = transfer_queue.family,
-                    .queue_count = transfer_queue.index + 1,
+                queues_creation_info.putAssumeCapacity(self.transfer_queue.family, vk.DeviceQueueCreateInfo{
+                    .queue_family_index = self.transfer_queue.family,
+                    .queue_count = self.transfer_queue.index + 1,
                     .p_queue_priorities = priorities.ptr,
                 });
             }
@@ -669,7 +819,13 @@ pub const GraphicsContext = struct {
         util.chain_tuple(&feature_chain);
 
         self.instance.getPhysicalDeviceFeatures2(physical_device, &feature_chain.@"0");
-        const base, const vulkan_11, const vulkan_13, const dynamic_state = feature_chain;
+        // zig fmt: off
+        const base, 
+        const vulkan_11, 
+        const vulkan_13, 
+        const dynamic_state =
+            feature_chain;
+        // zig fmt: on
 
         const supports_required_features =
             vulkan_11.shader_draw_parameters == .true and
@@ -727,9 +883,9 @@ pub const GraphicsContext = struct {
 
         const queue_families = try self.instance.getPhysicalDeviceQueueFamilyPropertiesAlloc(physical_device, allocator);
 
+        var present_queue: ?QueueAllocation.Queue = null;
         var graphics_queue: ?QueueAllocation.Queue = null;
         var transfer_queue: ?QueueAllocation.Queue = null;
-        var present_queue: ?QueueAllocation.Queue = null;
 
         for (queue_families, 0..) |family, i| {
             const family_index: u32 = @intCast(i);
@@ -767,11 +923,11 @@ pub const GraphicsContext = struct {
             }
         }
 
-        if (graphics_queue != null and present_queue != null) {
+        if (present_queue != null and graphics_queue != null and transfer_queue != null) {
             return QueueAllocation{
                 .present_queue = present_queue.?,
                 .graphics_queue = graphics_queue.?,
-                .transfer_queue = transfer_queue,
+                .transfer_queue = transfer_queue.?,
             };
         }
 
@@ -779,6 +935,9 @@ pub const GraphicsContext = struct {
     }
 
     fn deinitVulkan(self: *const Self) void {
+        self.device.destroyCommandPool(self.transfer_command_pool, null);
+        self.device.destroyCommandPool(self.graphics_command_pool, null);
+
         self.device.destroyPipeline(self.pipeline, null);
         self.device.destroyPipelineLayout(self.pipeline_layout, null);
 
