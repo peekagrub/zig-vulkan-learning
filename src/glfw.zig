@@ -232,6 +232,7 @@ pub const Window = opaque {
     pub const destroy = glfw.destroyWindow;
     pub const getUserPointer = glfw.getWindowUserPointer;
     pub const setUserPointer = glfw.setWindowUserPointer;
+    pub const setTitle = glfw.setWindowTitle;
     pub const getFramebufferSize = glfw.getFramebufferSize;
     pub const setFramebufferSizeCallback = glfw.setFramebufferSizeCallback;
     pub const shouldClose = glfw.windowShouldClose;
@@ -248,7 +249,13 @@ pub fn createWindow(
     try maybeError();
     unreachable;
 }
-extern fn glfwCreateWindow(width: c_int, height: c_int, title: [*:0]const u8, monitor: ?*Monitor, share: ?*Window) callconv(.c) ?*Window;
+extern fn glfwCreateWindow(
+    width: c_int,
+    height: c_int,
+    title: [*:0]const u8,
+    monitor: ?*Monitor,
+    share: ?*Window,
+) callconv(.c) ?*Window;
 
 pub const destroyWindow = glfwDestroyWindow;
 extern fn glfwDestroyWindow(window: *Window) callconv(.c) void;
@@ -279,6 +286,11 @@ extern fn glfwGetWindowUserPointer(window: *Window) callconv(.c) ?*anyopaque;
 
 pub const setWindowUserPointer = glfwSetWindowUserPointer;
 extern fn glfwSetWindowUserPointer(window: *Window, pointer: ?*anyopaque) callconv(.c) void;
+
+pub fn setWindowTitle(window: *Window, title: [:0]const u8) void {
+    glfwSetWindowTitle(window, title);
+}
+extern fn glfwSetWindowTitle(window: *Window, title: [*:0]const u8) callconv(.c) void;
 
 pub fn getFramebufferSize(window: *Window) struct { c_int, c_int } {
     var width: c_int = 0;
