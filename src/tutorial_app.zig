@@ -195,8 +195,10 @@ pub const TutorialApp = struct {
         log.debug("creating vertex buffer of size 0x{x} for {} vertices", .{ vertices_size, vertices.len });
         log.debug("creating index buffer of size 0x{x} for {} indices", .{ indices_size, indices.len });
 
-        const memory, const alignment = try Buffer.allocateMemory(
-            &.{ vertices_size, indices_size },
+        var sizes = [_]vk.DeviceSize{ vertices_size, indices_size };
+
+        const memory = try Buffer.allocateMemory(
+            &sizes,
             .{ .vertex_buffer = true, .index_buffer = true },
             .{ .device_local = true },
             null,
@@ -204,8 +206,6 @@ pub const TutorialApp = struct {
             gc.physical_device,
             gc.device,
         );
-
-        log.debug("Memory alignment should be: 0x{x}", .{alignment});
 
         const vertex_buffer = try gc.stagingBufferCopyAllocated(
             Vertex,
@@ -223,8 +223,8 @@ pub const TutorialApp = struct {
             &indices,
             .{ .index_buffer = true },
             memory,
-            vertices_size + alignment - (vertices_size % alignment),
-            vertices_size + alignment - (vertices_size % alignment),
+            sizes[0],
+            sizes[0],
             copy_cmd_buf,
         );
         errdefer index_buffer.deinit(gc.device);

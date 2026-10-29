@@ -101,14 +101,14 @@ pub const Buffer = struct {
     }
 
     pub fn allocateMemory(
-        sizes: []const vk.DeviceSize,
+        sizes: []vk.DeviceSize,
         usage: vk.BufferUsageFlags,
         properties: vk.MemoryPropertyFlags,
         queue_families: ?[]const u32,
         instance: vk.InstanceProxy,
         physical_device: vk.PhysicalDevice,
         device: vk.DeviceProxy,
-    ) !struct { vk.DeviceMemory, vk.DeviceSize } {
+    ) !vk.DeviceMemory {
         const sharing_mode: vk.SharingMode, const queues_count = blk: {
             if (queue_families) |families| {
                 if (families.len > 1) {
@@ -141,8 +141,11 @@ pub const Buffer = struct {
 
         log.debug("Recieved size pre-aligmnet: 0x{x}", .{memory_reqs.memory_requirements.size});
 
-        for (sizes[0..(sizes.len - 1)]) |s| {
-            size += memory_reqs.memory_requirements.alignment - (s % memory_reqs.memory_requirements.alignment);
+        for (sizes[0..(sizes.len - 1)]) |*s| {
+            const bytes_to_aligment = memory_reqs.memory_requirements.alignment - (s.* % memory_reqs.memory_requirements.alignment);
+
+            s.* += bytes_to_aligment;
+            size += bytes_to_aligment;
         }
 
         log.debug("Requested size post-aligmnet: 0x{x}", .{size});
@@ -155,6 +158,8 @@ pub const Buffer = struct {
 
         log.debug("Recieved size post-aligmnet: 0x{x}", .{memory_reqs.memory_requirements.size});
 
+        log.debug("Memory alignment should be: 0x{x}", .{memory_reqs.memory_requirements.alignment});
+
         const memory = try allocateDeviceMemory(
             memory_reqs.memory_requirements,
             properties,
@@ -163,7 +168,7 @@ pub const Buffer = struct {
             device,
         );
 
-        return .{ memory, memory_reqs.memory_requirements.alignment };
+        return memory;
     }
 
     pub fn deinit(self: *const Self, device: vk.DeviceProxy) void {
