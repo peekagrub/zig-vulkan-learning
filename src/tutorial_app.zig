@@ -85,6 +85,9 @@ pub const TutorialApp = struct {
 
         self.sc.deinit();
         self.gc.deinit();
+
+        _ = self.heap.reset(.free_all);
+
         self.deinitGlfw();
     }
 
@@ -195,46 +198,17 @@ pub const TutorialApp = struct {
         log.debug("creating vertex buffer of size 0x{x} for {} vertices", .{ vertices_size, vertices.len });
         log.debug("creating index buffer of size 0x{x} for {} indices", .{ indices_size, indices.len });
 
-        var sizes = [_]vk.DeviceSize{ vertices_size, indices_size };
-
-        const memory = try Buffer.allocateMemory(
-            &sizes,
-            .{ .vertex_buffer = true, .index_buffer = true },
-            .{ .device_local = true },
-            null,
-            gc.instance,
-            gc.physical_device,
-            gc.device,
-        );
-
-        const vertex_buffer = try gc.stagingBufferCopyAllocated(
-            Vertex,
-            &vertices,
-            .{ .vertex_buffer = true },
-            memory,
-            0,
-            0,
-            copy_cmd_buf,
-        );
-        errdefer vertex_buffer.deinit(gc.device);
-
-        const index_buffer = try gc.stagingBufferCopyAllocated(
-            Index,
-            &indices,
-            .{ .index_buffer = true },
-            memory,
-            sizes[0],
-            sizes[0],
-            copy_cmd_buf,
-        );
-        errdefer index_buffer.deinit(gc.device);
+        const buffers, const memory = try gc.stagingBufferCopyMuliple(.{
+            .{ Vertex, &vertices, vk.BufferUsageFlags{ .vertex_buffer = true } },
+            .{ Index, &indices, vk.BufferUsageFlags{ .index_buffer = true } },
+        }, .{ .device_local = true }, copy_cmd_buf);
 
         try copy_cmd_buf.endCommandBuffer();
         const fence = try gc.submitTransportCommand(copy_cmd_buf.handle);
 
         return .{
-            vertex_buffer,
-            index_buffer,
+            buffers[0],
+            buffers[1],
             memory,
             copy_cmd_buf.handle,
             fence,

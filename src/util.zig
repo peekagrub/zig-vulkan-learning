@@ -131,14 +131,14 @@ pub fn chain_tuple(tuple: anytype) void {
     const type_info = @typeInfo(T);
 
     if (type_info != .pointer) {
-        @compileError(@typeName(T) ++ " has to be a pointer to a tuple struct, got a " ++ @tagName(type_info));
+        @compileError(@typeName(T) ++ " has to be a pointer to a tuple, got a " ++ @tagName(type_info));
     }
 
     const Child = type_info.pointer.child;
     const child_info = @typeInfo(Child);
 
-    if (child_info != .@"struct") {
-        @compileError(@typeName(Child) ++ " has to be a tuple struct, got a " ++ @tagName(child_info));
+    if (child_info != .@"struct" and child_info.@"struct".is_tuple) {
+        @compileError(@typeName(Child) ++ " has to be a tuple, got a " ++ @tagName(child_info));
     }
 
     comptime var i: isize = tuple.len;

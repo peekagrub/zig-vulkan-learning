@@ -184,62 +184,6 @@ pub const GraphicsContext = struct {
         command_buffer.pipelineBarrier2(&dependency_info);
     }
 
-    pub fn stagingBufferCopy(
-        self: *Self,
-        SourceType: type,
-        src: []const SourceType,
-        usage: vk.BufferUsageFlags,
-        properties: vk.MemoryPropertyFlags,
-        staging_offset: vk.DeviceSize,
-        cmd_buf: vk.CommandBufferProxy,
-    ) !buffer.Buffer {
-        const size = @sizeOf(SourceType) * src.len;
-
-        if (self.staging_buffer == null) {
-            self.staging_buffer = try buffer.Buffer.init(
-                1024,
-                .{ .transfer_src = true },
-                .{ .host_visible = true, .host_coherent = true },
-                null,
-                self.instance,
-                self.physical_device,
-                self.device,
-            );
-        }
-
-        const staging_buffer = &(self.staging_buffer.?);
-
-        {
-            try staging_buffer.map(staging_offset, size, self.device);
-            defer staging_buffer.unmap(self.device);
-            try staging_buffer.copyTo(SourceType, src);
-        }
-
-        const dest_buffer = try buffer.Buffer.init(
-            size,
-            usage.merge(.{ .transfer_dst = true }),
-            properties,
-            self.queue_allocation.getBufferFamiles(self.heap.allocator()) catch null,
-            self.instance,
-            self.physical_device,
-            self.device,
-        );
-        errdefer dest_buffer.deinit(self.device);
-
-        cmd_buf.copyBuffer2(&vk.CopyBufferInfo2{
-            .src_buffer = staging_buffer.handle,
-            .dst_buffer = dest_buffer.handle,
-            .region_count = 1,
-            .p_regions = &.{vk.BufferCopy2{
-                .src_offset = 0,
-                .dst_offset = 0,
-                .size = size,
-            }},
-        });
-
-        return dest_buffer;
-    }
-
     pub fn stagingBufferCopyAllocated(
         self: *Self,
         SourceType: type,
@@ -298,6 +242,103 @@ pub const GraphicsContext = struct {
         });
 
         return dest_buffer;
+    }
+
+    pub fn stagingBufferCopyMuliple(
+        self: *Self,
+        tuple: anytype,
+        properties: vk.MemoryPropertyFlags,
+        cmd_buf: vk.CommandBufferProxy,
+    ) !struct { []buffer.Buffer, vk.DeviceMemory } {
+        comptime {
+            validateStagingBufferTuple(tuple);
+        }
+
+        const allocator = self.heap.allocator();
+        defer _ = self.heap.reset(.retain_capacity);
+
+        const sizes = try allocator.alloc(vk.DeviceSize, tuple.len);
+
+        var total_size: vk.DeviceSize = 0;
+        var total_usage = vk.BufferUsageFlags{ .transfer_dst = true };
+
+        inline for (tuple, sizes) |field, *size| {
+            total_usage = total_usage.merge(field.@"2");
+            size.* = @sizeOf(field.@"0") * field.@"1".len;
+            total_size += size.*;
+        }
+
+        const memory = try buffer.Buffer.allocateMemory(
+            sizes,
+            total_usage,
+            properties,
+            null,
+            self.instance,
+            self.physical_device,
+            self.device,
+        );
+
+        if (self.staging_buffer == null) {
+            const buf_block_size = 1024;
+            self.staging_buffer = try buffer.Buffer.init(
+                total_size + buf_block_size - (total_size % buf_block_size),
+                .{ .transfer_src = true },
+                .{ .host_visible = true, .host_coherent = true },
+                null,
+                self.instance,
+                self.physical_device,
+                self.device,
+            );
+        }
+
+        const staging_buffer = &(self.staging_buffer.?);
+
+        if (staging_buffer.size < total_size) {
+            return error.InsuffiecientMemory;
+        }
+
+        const dest_buffers = try allocator.alloc(buffer.Buffer, tuple.len);
+        @memset(dest_buffers, buffer.Buffer{});
+        errdefer {
+            for (dest_buffers) |dest_buffer| {
+                if (dest_buffer.handle != .null) {
+                    dest_buffer.deinit(self.device);
+                }
+            }
+        }
+
+        var offset: vk.DeviceSize = 0;
+
+        inline for (tuple, sizes, dest_buffers) |field, size, *dest_buffer| {
+            {
+                try staging_buffer.map(offset, size, self.device);
+                defer staging_buffer.unmap(self.device);
+                try staging_buffer.copyTo(field.@"0", field.@"1");
+            }
+
+            dest_buffer.* = try buffer.Buffer.initAllocated(
+                size,
+                field.@"2".merge(.{ .transfer_dst = true }),
+                memory,
+                offset,
+                self.queue_allocation.getBufferFamiles(self.heap.allocator()) catch null,
+                self.device,
+            );
+
+            cmd_buf.copyBuffer2(&vk.CopyBufferInfo2{
+                .src_buffer = staging_buffer.handle,
+                .dst_buffer = dest_buffer.handle,
+                .region_count = 1,
+                .p_regions = &.{vk.BufferCopy2{
+                    .src_offset = offset,
+                    .dst_offset = 0,
+                    .size = size,
+                }},
+            });
+            offset += size;
+        }
+
+        return .{ dest_buffers, memory };
     }
 
     fn initVulkan(self: *Self, window: *glfw.Window) !void {
@@ -1128,4 +1169,88 @@ fn debugMessageCallBack(
     }
 
     return .false;
+}
+
+fn intToString(int: u32, buf: []u8) ![]const u8 {
+    return try std.fmt.bufPrint(buf, "{}", .{int});
+}
+
+fn validateStagingBufferTuple(tuple: anytype) void {
+    const tuple_info = @typeInfo(@TypeOf(tuple));
+
+    if (tuple_info != .@"struct" and tuple_info.@"struct".is_tuple) {
+        @compileError(@typeName(@TypeOf(tuple)) ++ " has to be a tuple of tuples, got a " ++ @tagName(tuple_info));
+    }
+
+    inline for (tuple_info.@"struct".field_types, 0..) |field_type, i| {
+        const field_info = @typeInfo(field_type);
+        if (field_info != .@"struct" and field_info.@"struct".is_tuple) {
+            @compileError(@typeName(field_type) ++ " has to be a tuple, got a " ++ @tagName(field_info));
+        }
+
+        if (field_info.@"struct".field_types.len != 3) {
+            comptime var buf: [20]u8 = undefined;
+
+            @compileError(@typeName(field_type) ++
+                " has to be a tuple with 3 fields, got a tuple with " ++
+                try intToString(field_info.@"struct".field_types.len, &buf) ++
+                " fields");
+        }
+
+        const ArrayElemType = tuple[i][0];
+
+        inline for (field_info.@"struct".field_types, 0..) |tuple_field_type, j| {
+            const tuple_field_info = @typeInfo(tuple_field_type);
+            switch (j) {
+                0 => {
+                    if (tuple_field_info != .type) {
+                        @compileError(@typeName(tuple_field_type) ++
+                            " has to be a type, got a " ++
+                            @tagName(tuple_field_info));
+                    }
+                },
+                1 => {
+                    switch (tuple_field_info) {
+                        .pointer => |ptr| {
+                            const Child = switch (ptr.size) {
+                                .one => blk: {
+                                    const child_info = @typeInfo(ptr.child);
+                                    if (child_info != .array) {
+                                        @compileError(@typeName(tuple_field_type) ++
+                                            " has to be an slice, got a " ++
+                                            @tagName(tuple_field_info));
+                                    }
+                                    break :blk child_info.array.child;
+                                },
+                                .slice => ptr.child,
+                                else => {
+                                    @compileError(@typeName(tuple_field_type) ++
+                                        " has to be an slice, got a " ++
+                                        @tagName(tuple_field_info));
+                                },
+                            };
+                            if (Child != ArrayElemType) {
+                                @compileError(@typeName(tuple_field_type) ++
+                                    " has to be an slice of " ++
+                                    @typeName(ArrayElemType) ++
+                                    ", got a slice of " ++ @typeName(ptr.child));
+                            }
+                        },
+                        else => {
+                            @compileError(@typeName(tuple_field_type) ++
+                                " has to be an array or slice, got a " ++
+                                @tagName(tuple_field_info));
+                        },
+                    }
+                },
+                2 => {
+                    if (tuple_field_type != vk.BufferUsageFlags) {
+                        @compileError(@typeName(tuple_field_type) ++
+                            " has to be an " ++ @typeName(vk.BufferUsageFlags));
+                    }
+                },
+                else => unreachable,
+            }
+        }
+    }
 }
