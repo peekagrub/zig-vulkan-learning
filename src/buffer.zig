@@ -6,9 +6,9 @@ const log = std.log.scoped(.buffer);
 pub const Buffer = struct {
     const Self = @This();
 
-    size: vk.DeviceSize,
-    handle: vk.Buffer,
-    device_memory: vk.DeviceMemory,
+    size: vk.DeviceSize = 0,
+    handle: vk.Buffer = .null,
+    device_memory: vk.DeviceMemory = .null,
     host_memory: ?*anyopaque = null,
     mapped_size: vk.DeviceSize = 0,
     can_map: bool = false,
