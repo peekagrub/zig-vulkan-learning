@@ -2,10 +2,17 @@ const std = @import("std");
 const vk = @import("vulkan");
 
 const glfw = @import("glfw.zig");
+const buffer = @import("buffer.zig");
+const mesh = @import("mesh.zig");
 const swapchain = @import("swapchain.zig");
+const graphics_context = @import("graphics_context.zig");
 
+const Buffer = buffer.Buffer;
 const Swapchain = swapchain.Swapchain;
-const GraphicsContext = @import("graphics_context.zig").GraphicsContext;
+const GraphicsContext = graphics_context.GraphicsContext;
+
+const Vertex = mesh.Vertex;
+const Index = mesh.Index;
 
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -14,6 +21,17 @@ const ArenaAllocator = std.heap.ArenaAllocator;
 const log = std.log.scoped(.app);
 
 pub const max_frames_in_flight = 2;
+const vertices = [_]Vertex{
+    .{ .pos = .{ 0.5, -0.5 }, .color = .{ 1, 1, 1 } },
+    .{ .pos = .{ 0.5, 0.5 }, .color = .{ 0, 0, 1 } },
+    .{ .pos = .{ -0.5, -0.5 }, .color = .{ 0, 1, 0 } },
+    .{ .pos = .{ -0.5, 0.5 }, .color = .{ 1, 0, 0 } },
+};
+
+const indices = [_]Index{
+    0, 1, 2,
+    3, 2, 1,
+};
 
 pub const TutorialApp = struct {
     const Self = @This();
@@ -33,6 +51,10 @@ pub const TutorialApp = struct {
     cmd_buf_handles: []vk.CommandBuffer,
     cmd_buf_proxies: []vk.CommandBufferProxy,
 
+    buffer_memory: vk.DeviceMemory,
+    vertex_buffer: Buffer,
+    index_buffer: Buffer,
+
     pub fn init(gpa: Allocator, heap: *ArenaAllocator, io: Io) !Self {
         return initInner(gpa, heap, io) catch |err| {
             log.err("Failed to init the app. Error: {s}", .{@errorName(err)});
@@ -49,6 +71,11 @@ pub const TutorialApp = struct {
 
     pub fn deinit(self: *const Self) void {
         self.gc.device.deviceWaitIdle() catch {};
+
+        self.vertex_buffer.deinit(self.gc.device);
+        self.index_buffer.deinit(self.gc.device);
+
+        self.gc.device.freeMemory(self.buffer_memory, null);
 
         self.deinitFences();
         self.gpa.free(self.draw_fences);
@@ -73,8 +100,17 @@ pub const TutorialApp = struct {
     fn initInner(gpa: Allocator, heap: *ArenaAllocator, io: Io) !Self {
         const window = try initGlfw();
 
-        const gc = try GraphicsContext.init(window, gpa, heap.allocator(), io);
+        var gc = try GraphicsContext.init(window, gpa, heap.allocator(), io);
         errdefer gc.deinit();
+
+        // zig fmt: off
+        const vertex_buffer, 
+        const index_buffer, 
+        const memory, 
+        const cmd_buf, 
+        const fence = 
+        // zig fmt: on
+            try createDataBuffers(&gc);
 
         const cmd_buf_handles, const cmd_buf_proxies =
             try allocCommandBuffers(&gc, gc.device.wrapper, gpa);
@@ -89,6 +125,8 @@ pub const TutorialApp = struct {
         );
         errdefer sc.deinit();
 
+        try gc.releaseTransportCommand(cmd_buf, fence);
+
         return Self{
             .io = io,
             .gpa = gpa,
@@ -99,6 +137,9 @@ pub const TutorialApp = struct {
             .draw_fences = draw_fences,
             .cmd_buf_handles = cmd_buf_handles,
             .cmd_buf_proxies = cmd_buf_proxies,
+            .buffer_memory = memory,
+            .vertex_buffer = vertex_buffer,
+            .index_buffer = index_buffer,
         };
     }
 
@@ -139,6 +180,65 @@ pub const TutorialApp = struct {
         }
 
         return .{ handles, proxies };
+    }
+
+    fn createDataBuffers(gc: *GraphicsContext) !struct { Buffer, Buffer, vk.DeviceMemory, vk.CommandBuffer, vk.Fence } {
+        const copy_cmd_buf = try gc.obtainTransportCommand();
+
+        try copy_cmd_buf.beginCommandBuffer(&vk.CommandBufferBeginInfo{ .flags = .{
+            .one_time_submit = true,
+        } });
+
+        const vertices_size = @sizeOf(Vertex) * vertices.len;
+        const indices_size = @sizeOf(Index) * indices.len;
+
+        log.debug("creating vertex buffer of size 0x{x} for {} vertices", .{ vertices_size, vertices.len });
+        log.debug("creating index buffer of size 0x{x} for {} indices", .{ indices_size, indices.len });
+
+        const memory, const alignment = try Buffer.allocateMemory(
+            &.{ vertices_size, indices_size },
+            .{ .vertex_buffer = true, .index_buffer = true },
+            .{ .device_local = true },
+            null,
+            gc.instance,
+            gc.physical_device,
+            gc.device,
+        );
+
+        log.debug("Memory alignment should be: 0x{x}", .{alignment});
+
+        const vertex_buffer = try gc.stagingBufferCopyAllocated(
+            Vertex,
+            &vertices,
+            .{ .vertex_buffer = true },
+            memory,
+            0,
+            0,
+            copy_cmd_buf,
+        );
+        errdefer vertex_buffer.deinit(gc.device);
+
+        const index_buffer = try gc.stagingBufferCopyAllocated(
+            Index,
+            &indices,
+            .{ .index_buffer = true },
+            memory,
+            vertices_size + alignment - (vertices_size % alignment),
+            vertices_size + alignment - (vertices_size % alignment),
+            copy_cmd_buf,
+        );
+        errdefer index_buffer.deinit(gc.device);
+
+        try copy_cmd_buf.endCommandBuffer();
+        const fence = try gc.submitTransportCommand(copy_cmd_buf.handle);
+
+        return .{
+            vertex_buffer,
+            index_buffer,
+            memory,
+            copy_cmd_buf.handle,
+            fence,
+        };
     }
 
     fn allocDrawFences(device: *const vk.DeviceProxy, allocator: Allocator) ![]vk.Fence {
@@ -245,8 +345,10 @@ pub const TutorialApp = struct {
                 .offset = .{ .x = 0, .y = 0 },
                 .extent = self.sc.swapchain_extent,
             }});
+            cmd_proxy.bindVertexBuffers(0, &.{self.vertex_buffer.handle}, &.{0});
+            cmd_proxy.bindIndexBuffer(self.index_buffer.handle, 0, .uint16);
 
-            cmd_proxy.draw(3, 1, 0, 0);
+            cmd_proxy.drawIndexed(indices.len, 1, 0, 0, 0);
         }
 
         self.gc.transitionImageLayout(

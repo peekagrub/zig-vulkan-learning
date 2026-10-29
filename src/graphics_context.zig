@@ -4,6 +4,8 @@ const vk = @import("vulkan");
 
 const glfw = @import("glfw.zig");
 const util = @import("util.zig");
+const buffer = @import("buffer.zig");
+const mesh = @import("mesh.zig");
 const swapchain = @import("swapchain.zig");
 
 const debug = builtin.mode == .debug;
@@ -47,6 +49,8 @@ pub const GraphicsContext = struct {
     graphics_command_pool: vk.CommandPool = .null,
     transfer_command_pool: vk.CommandPool = .null,
 
+    staging_buffer: ?buffer.Buffer = null,
+
     pub fn init(window: *glfw.Window, gpa: Allocator, temp: Allocator, io: Io) !Self {
         const heap = try gpa.create(ArenaAllocator);
         errdefer gpa.destroy(heap);
@@ -76,8 +80,6 @@ pub const GraphicsContext = struct {
     pub fn allocGraphicsCommandBuffers(self: *const Self, count: u32) ![]vk.CommandBuffer {
         const command_buffers = try self.gpa.alloc(vk.CommandBuffer, count);
         errdefer self.gpa.free(command_buffers);
-
-        log.debug("Requested {d} and got {d} command buffers form alloc", .{ count, command_buffers.len });
 
         try self.device.allocateCommandBuffers(&vk.CommandBufferAllocateInfo{
             .command_pool = self.graphics_command_pool,
@@ -180,6 +182,122 @@ pub const GraphicsContext = struct {
         };
 
         command_buffer.pipelineBarrier2(&dependency_info);
+    }
+
+    pub fn stagingBufferCopy(
+        self: *Self,
+        SourceType: type,
+        src: []const SourceType,
+        usage: vk.BufferUsageFlags,
+        properties: vk.MemoryPropertyFlags,
+        staging_offset: vk.DeviceSize,
+        cmd_buf: vk.CommandBufferProxy,
+    ) !buffer.Buffer {
+        const size = @sizeOf(SourceType) * src.len;
+
+        if (self.staging_buffer == null) {
+            self.staging_buffer = try buffer.Buffer.init(
+                1024,
+                .{ .transfer_src = true },
+                .{ .host_visible = true, .host_coherent = true },
+                null,
+                self.instance,
+                self.physical_device,
+                self.device,
+            );
+        }
+
+        const staging_buffer = &(self.staging_buffer.?);
+
+        {
+            try staging_buffer.map(staging_offset, size, self.device);
+            defer staging_buffer.unmap(self.device);
+            try staging_buffer.copyTo(SourceType, src);
+        }
+
+        const dest_buffer = try buffer.Buffer.init(
+            size,
+            usage.merge(.{ .transfer_dst = true }),
+            properties,
+            self.queue_allocation.getBufferFamiles(self.heap.allocator()) catch null,
+            self.instance,
+            self.physical_device,
+            self.device,
+        );
+        errdefer dest_buffer.deinit(self.device);
+
+        cmd_buf.copyBuffer2(&vk.CopyBufferInfo2{
+            .src_buffer = staging_buffer.handle,
+            .dst_buffer = dest_buffer.handle,
+            .region_count = 1,
+            .p_regions = &.{vk.BufferCopy2{
+                .src_offset = 0,
+                .dst_offset = 0,
+                .size = size,
+            }},
+        });
+
+        return dest_buffer;
+    }
+
+    pub fn stagingBufferCopyAllocated(
+        self: *Self,
+        SourceType: type,
+        src: []const SourceType,
+        usage: vk.BufferUsageFlags,
+        memory: vk.DeviceMemory,
+        staging_offset: vk.DeviceSize,
+        dst_offset: vk.DeviceSize,
+        cmd_buf: vk.CommandBufferProxy,
+    ) !buffer.Buffer {
+        const size = @sizeOf(SourceType) * src.len;
+
+        if (self.staging_buffer == null) {
+            self.staging_buffer = try buffer.Buffer.init(
+                1024,
+                .{ .transfer_src = true },
+                .{ .host_visible = true, .host_coherent = true },
+                null,
+                self.instance,
+                self.physical_device,
+                self.device,
+            );
+        }
+
+        const staging_buffer = &(self.staging_buffer.?);
+
+        if (staging_buffer.size < size) {
+            return error.InsuffiecientMemory;
+        }
+
+        {
+            try staging_buffer.map(staging_offset, size, self.device);
+            defer staging_buffer.unmap(self.device);
+            try staging_buffer.copyTo(SourceType, src);
+        }
+
+        const dest_buffer = try buffer.Buffer.initAllocated(
+            size,
+            usage.merge(.{ .transfer_dst = true }),
+            memory,
+            dst_offset,
+            self.queue_allocation.getBufferFamiles(self.heap.allocator()) catch null,
+            self.device,
+        );
+        errdefer dest_buffer.deinit(self.device);
+
+        cmd_buf.copyBuffer2(&vk.CopyBufferInfo2{
+            .src_buffer = staging_buffer.handle,
+            .dst_buffer = dest_buffer.handle,
+            .region_count = 1,
+            .p_regions = &.{vk.BufferCopy2{
+                .src_offset = staging_offset,
+                .dst_offset = 0,
+                .size = size,
+            }},
+        });
+
+        return dest_buffer;
     }
 
     fn initVulkan(self: *Self, window: *glfw.Window) !void {
@@ -491,7 +609,12 @@ pub const GraphicsContext = struct {
             .p_name = "fragMain",
         } };
 
-        const vertex_input_state = vk.PipelineVertexInputStateCreateInfo{};
+        const vertex_input_state = vk.PipelineVertexInputStateCreateInfo{
+            .vertex_binding_description_count = 1,
+            .p_vertex_binding_descriptions = &.{mesh.Vertex.binding_description},
+            .vertex_attribute_description_count = mesh.Vertex.attribute_description.len,
+            .p_vertex_attribute_descriptions = (&mesh.Vertex.attribute_description).ptr,
+        };
 
         const input_assembly_state = vk.PipelineInputAssemblyStateCreateInfo{
             .topology = .triangle_list,
@@ -783,6 +906,19 @@ pub const GraphicsContext = struct {
 
             return queue_families;
         }
+
+        pub fn getBufferFamiles(self: *const QueueAllocation, allocator: Allocator) ![]u32 {
+            const len: u2 = if (self.graphics_queue.family == self.transfer_queue.family) 1 else 2;
+
+            const queue_families = try allocator.alloc(u32, len);
+
+            queue_families[0] = self.graphics_queue.family;
+            // if len = 1 then 1 % 1 = 0, if len = 2 then 1 % 2 = 1
+            // so in both cases it sets the correct index to the graphics_queue family
+            queue_families[1 % len] = self.transfer_queue.family;
+
+            return queue_families;
+        }
     };
 
     fn isDeviceSuitable(self: *const Self, physical_device: vk.PhysicalDevice) !?DeviceCanidate {
@@ -935,6 +1071,10 @@ pub const GraphicsContext = struct {
     }
 
     fn deinitVulkan(self: *const Self) void {
+        if (self.staging_buffer) |staging_buffer| {
+            staging_buffer.deinit(self.device);
+        }
+
         self.device.destroyCommandPool(self.transfer_command_pool, null);
         self.device.destroyCommandPool(self.graphics_command_pool, null);
 
