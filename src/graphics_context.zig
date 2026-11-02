@@ -88,24 +88,47 @@ pub const GraphicsContext = struct {
         try self.createDescriptorSets(count);
     }
 
-    pub fn updateUniformDescriptors(self: *const Self, buffers: []const vk.Buffer, size: vk.DeviceSize) void {
+    pub fn updateUniformDescriptors(self: *const Self, buffers: []const buffer.Buffer, binding: u32) void {
         for (buffers, 0..) |buf, i| {
-            const buffer_info = vk.DescriptorBufferInfo{
-                .buffer = buf,
-                .offset = 0,
-                .range = size,
-            };
-            const descriptor_write = vk.WriteDescriptorSet{
-                .dst_set = self.descriptor_sets[i],
-                .dst_binding = 0,
-                .dst_array_element = 0,
-                .descriptor_count = 1,
-                .descriptor_type = .uniform_buffer,
-                .p_buffer_info = &.{buffer_info},
-                .p_image_info = &.{},
-                .p_texel_buffer_view = &.{},
-            };
-            self.device.updateDescriptorSets(&descriptor_write, null);
+            self.device.updateDescriptorSets(
+                &.{vk.WriteDescriptorSet{
+                    .dst_set = self.descriptor_sets[i],
+                    .dst_binding = binding,
+                    .dst_array_element = 0,
+                    .descriptor_count = 1,
+                    .descriptor_type = .uniform_buffer,
+                    .p_buffer_info = &.{.{
+                        .buffer = buf.handle,
+                        .offset = 0,
+                        .range = buf.size,
+                    }},
+                    .p_image_info = &.{},
+                    .p_texel_buffer_view = &.{},
+                }},
+                null,
+            );
+        }
+    }
+
+    pub fn updateSamplerDescriptors(self: *const Self, samplers: []vk.Sampler, image_views: []vk.ImageView, descriptor_type: vk.DescriptorType, binding: u32) void {
+        for (samplers, image_views, 0..) |sampler, image_view, i| {
+            self.device.updateDescriptorSets(
+                &.{vk.WriteDescriptorSet{
+                    .dst_set = self.descriptor_sets[i],
+                    .dst_binding = binding,
+                    .dst_array_element = 0,
+                    .descriptor_count = 1,
+                    .descriptor_type = descriptor_type,
+                    .p_buffer_info = &.{},
+                    .p_image_info = &.{vk.DescriptorImageInfo{
+                        .sampler = sampler,
+                        .image_view = image_view,
+                        .image_layout = .shader_read_only_optimal,
+                    }},
+                    .p_texel_buffer_view = &.{},
+                }},
+                null,
+            );
         }
     }
 
@@ -653,12 +676,20 @@ pub const GraphicsContext = struct {
     }
 
     fn createDescriptorSetLayout(self: *Self) !void {
-        const bindings = [_]vk.DescriptorSetLayoutBinding{vk.DescriptorSetLayoutBinding{
-            .binding = 0,
-            .descriptor_type = .uniform_buffer,
-            .descriptor_count = 1,
-            .stage_flags = .{ .vertex = true },
-        }};
+        const bindings = [_]vk.DescriptorSetLayoutBinding{
+            vk.DescriptorSetLayoutBinding{
+                .binding = 0,
+                .descriptor_type = .uniform_buffer,
+                .descriptor_count = 1,
+                .stage_flags = .{ .vertex = true },
+            },
+            vk.DescriptorSetLayoutBinding{
+                .binding = 1,
+                .descriptor_type = .uniform_buffer,
+                .descriptor_count = 1,
+                .stage_flags = .{ .vertex = true },
+            },
+        };
 
         self.descriptor_set_layout = try self.device.createDescriptorSetLayout(&vk.DescriptorSetLayoutCreateInfo{
             .binding_count = @intCast(bindings.len),
@@ -667,10 +698,16 @@ pub const GraphicsContext = struct {
     }
 
     fn createDescriptorPool(self: *Self, comptime count: u32) !void {
-        const pool_sizes = [_]vk.DescriptorPoolSize{vk.DescriptorPoolSize{
-            .type = .uniform_buffer,
-            .descriptor_count = count,
-        }};
+        const pool_sizes = [_]vk.DescriptorPoolSize{
+            vk.DescriptorPoolSize{
+                .type = .uniform_buffer,
+                .descriptor_count = count,
+            },
+            vk.DescriptorPoolSize{
+                .type = .uniform_buffer,
+                .descriptor_count = count,
+            },
+        };
 
         self.descriptor_pool = try self.device.createDescriptorPool(&vk.DescriptorPoolCreateInfo{
             .max_sets = count,

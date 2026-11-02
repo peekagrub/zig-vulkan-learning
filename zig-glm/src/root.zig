@@ -794,6 +794,7 @@ pub fn as(comptime Real: type, comptime api: GraphicsApi) type {
                         result.fields[col][row] = sum;
                     }
                 }
+                return result;
             }
 
             pub fn transpose(self: Self) Self {

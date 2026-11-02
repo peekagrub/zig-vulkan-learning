@@ -13,6 +13,9 @@ pub fn build(b: *std.Build) void {
         }),
     });
 
+    const zig_glm = b.dependency("zig_glm", .{});
+    exe.root_module.addImport("glm", zig_glm.module("zig_glm"));
+
     const vulkan = b.dependency("vulkan", .{
         .registry = b.dependency("vulkan_headers", .{}).path("registry/vk.xml"),
         .target = b.resolveTargetQuery(.{}),

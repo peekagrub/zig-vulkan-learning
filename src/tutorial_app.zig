@@ -4,6 +4,7 @@ const vk = @import("vulkan");
 const glfw = @import("glfw.zig");
 const buffer = @import("buffer.zig");
 const mesh = @import("mesh.zig");
+const ub = @import("uniform_buffer.zig");
 const swapchain = @import("swapchain.zig");
 const graphics_context = @import("graphics_context.zig");
 
@@ -55,6 +56,11 @@ pub const TutorialApp = struct {
     vertex_buffer: Buffer,
     index_buffer: Buffer,
 
+    uniform_device_memory: vk.DeviceMemory,
+    projection_memory: []*ub.ProjectionMatrices,
+    time_memory: []*ub.Time,
+    uniform_buffers: []Buffer,
+
     pub fn init(gpa: Allocator, heap: *ArenaAllocator, io: Io) !Self {
         return initInner(gpa, heap, io) catch |err| {
             log.err("Failed to init the app. Error: {s}", .{@errorName(err)});
@@ -71,6 +77,14 @@ pub const TutorialApp = struct {
 
     pub fn deinit(self: *const Self) void {
         self.gc.device.deviceWaitIdle() catch {};
+
+        for (self.uniform_buffers) |buf| {
+            buf.deinit(self.gc.device);
+        }
+        self.gpa.free(self.uniform_buffers);
+        self.gpa.free(self.projection_memory);
+        self.gpa.free(self.time_memory);
+        self.gc.device.freeMemory(self.uniform_device_memory, null);
 
         self.vertex_buffer.deinit(self.gc.device);
         self.index_buffer.deinit(self.gc.device);
@@ -116,7 +130,11 @@ pub const TutorialApp = struct {
         // zig fmt: on
             try createDataBuffers(&gc);
 
+        const uniform_buffers, const uniform_memory, const projection_data, const time_data = try createUniformBuffers(&gc, gpa);
+
         try gc.allocDescriptorSets(max_frames_in_flight);
+        gc.updateUniformDescriptors(uniform_buffers[0..max_frames_in_flight], 0);
+        gc.updateUniformDescriptors(uniform_buffers[max_frames_in_flight..], 1);
 
         const cmd_buf_handles, const cmd_buf_proxies =
             try allocCommandBuffers(&gc, gc.device.wrapper, gpa);
@@ -151,6 +169,10 @@ pub const TutorialApp = struct {
             .buffer_memory = memory,
             .vertex_buffer = vertex_buffer,
             .index_buffer = index_buffer,
+            .uniform_device_memory = uniform_memory,
+            .projection_memory = projection_data,
+            .time_memory = time_data,
+            .uniform_buffers = uniform_buffers,
         };
     }
 
@@ -223,6 +245,57 @@ pub const TutorialApp = struct {
         };
     }
 
+    fn createUniformBuffers(
+        gc: *GraphicsContext,
+        allocator: Allocator,
+    ) !struct {
+        []buffer.Buffer,
+        vk.DeviceMemory,
+        []*ub.ProjectionMatrices,
+        []*ub.Time,
+    } {
+        const uniform_buffers = try allocator.alloc(buffer.Buffer, max_frames_in_flight * 2);
+        errdefer allocator.free(uniform_buffers);
+
+        const projection_matrix_data = try allocator.alloc(*ub.ProjectionMatrices, max_frames_in_flight);
+        errdefer allocator.free(projection_matrix_data);
+
+        const time_data = try allocator.alloc(*ub.Time, max_frames_in_flight);
+        errdefer allocator.free(time_data);
+
+        const tuple_fields: [max_frames_in_flight * 2]type = @splat(@Tuple(&.{ vk.DeviceSize, vk.BufferUsageFlags }));
+        const Tuple = @Tuple(&tuple_fields);
+
+        comptime var tuple: Tuple = undefined;
+        inline for (&tuple, 0..) |*field, i| {
+            if (i < max_frames_in_flight) {
+                field.* = .{ @sizeOf(ub.ProjectionMatrices), vk.BufferUsageFlags{ .uniform_buffer = true } };
+            } else {
+                field.* = .{ @sizeOf(ub.Time), vk.BufferUsageFlags{ .uniform_buffer = true } };
+            }
+        }
+
+        const aligned_sizes, const buffers, const uniform_memory = try gc.bufferInitMultiple(
+            tuple,
+            .{ .host_visible = true, .host_coherent = true },
+        );
+
+        @memcpy(uniform_buffers, &buffers);
+
+        const data: [*]u8 = @ptrCast(@alignCast(try gc.device.mapMemory2(&vk.MemoryMapInfo{
+            .memory = uniform_memory,
+            .offset = 0,
+            .size = (@sizeOf(ub.ProjectionMatrices) + @sizeOf(ub.Time)) * max_frames_in_flight,
+        })));
+        projection_matrix_data[0] = @ptrCast(@alignCast(data));
+        projection_matrix_data[1] = @ptrCast(@alignCast(data + aligned_sizes[0]));
+
+        time_data[0] = @ptrCast(@alignCast(data + aligned_sizes[0] + aligned_sizes[1]));
+        time_data[1] = @ptrCast(@alignCast(data + aligned_sizes[0] + aligned_sizes[1] + aligned_sizes[2]));
+
+        return .{ uniform_buffers, uniform_memory, projection_matrix_data, time_data };
+    }
+
     fn allocDrawFences(device: *const vk.DeviceProxy, allocator: Allocator) ![]vk.Fence {
         const fences = try allocator.alloc(vk.Fence, max_frames_in_flight);
         errdefer allocator.free(fences);
@@ -245,7 +318,7 @@ pub const TutorialApp = struct {
     fn runInner(self: *Self) !void {
         log.debug("Beginning rendering", .{});
 
-        while (!self.window.shouldClose()) : (self.frame_index += 1) {
+        while (!self.window.shouldClose()) {
             glfw.pollEvents();
 
             const index = self.frame_index % max_frames_in_flight;
@@ -256,22 +329,45 @@ pub const TutorialApp = struct {
                 std.math.maxInt(u64),
             );
 
-            const image = try self.sc.acquireNextImage(index);
+            const image = self.sc.acquireNextImage(index) catch |err| {
+                if (err == error.OutOfDateKHR) {
+                    try self.sc.recreate(getFramebufferExtent(self.window));
+
+                    for (self.projection_memory) |ubd| {
+                        ubd.update(
+                            @floatFromInt(self.sc.swapchain_extent.height),
+                            @floatFromInt(self.sc.swapchain_extent.height),
+                        );
+                    }
+                    continue;
+                } else return err;
+            };
+
+            defer self.frame_index += 1;
 
             try self.gc.device.resetFences(&.{self.draw_fences[index]});
+            try self.drawFrame(image, index);
 
-            try self.drawFrame(image);
+            self.time_memory[index].* = 0;
+
             try self.submitFrame(image.render_semaphore, index);
 
             const present_state = try self.sc.present(self.gc.present_queue);
             if (present_state == .suboptimal) {
                 try self.sc.recreate(getFramebufferExtent(self.window));
+
+                for (self.projection_memory) |ubd| {
+                    ubd.update(
+                        @floatFromInt(self.sc.swapchain_extent.height),
+                        @floatFromInt(self.sc.swapchain_extent.height),
+                    );
+                }
             }
         }
     }
 
-    fn drawFrame(self: *Self, image: swapchain.SwapImage) !void {
-        const cmd_proxy = self.cmd_buf_proxies[self.frame_index % max_frames_in_flight];
+    fn drawFrame(self: *Self, image: swapchain.SwapImage, index: u64) !void {
+        const cmd_proxy = self.cmd_buf_proxies[index];
         try cmd_proxy.beginCommandBuffer(&vk.CommandBufferBeginInfo{});
 
         self.gc.transitionImageLayout(
@@ -294,7 +390,7 @@ pub const TutorialApp = struct {
             .resolve_mode = .{},
             .resolve_image_view = .null,
             .resolve_image_layout = .undefined,
-            .load_op = .dont_care,
+            .load_op = .clear,
             .store_op = .store,
             .clear_value = .{ .color = .{ .float_32 = .{ 0, 0, 0, 0 } } },
         };
@@ -329,6 +425,13 @@ pub const TutorialApp = struct {
             }});
             cmd_proxy.bindVertexBuffers(0, &.{self.vertex_buffer.handle}, &.{0});
             cmd_proxy.bindIndexBuffer(self.index_buffer.handle, 0, .uint16);
+            cmd_proxy.bindDescriptorSets2(&vk.BindDescriptorSetsInfo{
+                .stage_flags = .{ .vertex = true },
+                .layout = self.gc.pipeline_layout,
+                .first_set = 0,
+                .descriptor_set_count = 1,
+                .p_descriptor_sets = &.{self.gc.descriptor_sets[index]},
+            });
 
             cmd_proxy.drawIndexed(indices.len, 1, 0, 0, 0);
         }
