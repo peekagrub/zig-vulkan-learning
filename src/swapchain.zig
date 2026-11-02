@@ -118,13 +118,17 @@ pub const Swapchain = struct {
     }
 
     pub fn present(self: *Swapchain, queue: vk.QueueProxy) !PresentState {
-        const result = try queue.presentKHR(&vk.PresentInfoKHR{
+        const result = queue.presentKHR(&vk.PresentInfoKHR{
             .wait_semaphore_count = 1,
             .p_wait_semaphores = &.{self.swap_images[self.image_index].render_semaphore},
             .swapchain_count = 1,
             .p_swapchains = &.{self.handle},
             .p_image_indices = &.{self.image_index},
-        });
+        }) catch |err| {
+            if (err == error.OutOfDateKHR) {
+                return .suboptimal;
+            } else return err;
+        };
 
         return if (result == .suboptimal_khr) .suboptimal else .optimal;
     }
@@ -177,6 +181,8 @@ pub const Swapchain = struct {
             .old_swapchain = self.handle,
         }, null);
         errdefer self.device.destroySwapchainKHR(self.handle, null);
+
+        self.swapchain_extent = surface_extent;
     }
 
     fn createSyncObjects(self: *Self) !void {
