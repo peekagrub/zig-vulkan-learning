@@ -140,7 +140,6 @@ pub const Buffer = struct {
         device.getDeviceBufferMemoryRequirements(&vk.DeviceBufferMemoryRequirements{
             .p_create_info = &create_info,
         }, &memory_reqs);
-
         log.debug("Recieved size pre-aligmnet: 0x{x}", .{memory_reqs.memory_requirements.size});
 
         for (sizes[0..(sizes.len - 1)]) |*s| {
@@ -181,6 +180,7 @@ pub const Buffer = struct {
     }
 
     pub fn map(self: *Buffer, offset: u64, size: u64, device: vk.DeviceProxy) !void {
+        log.debug("Mapping from 0x{x} to 0x{x} for buffer with size 0x{x}", .{ offset, offset + size, self.size });
         std.debug.assert(self.can_map);
         std.debug.assert(self.size >= size + offset);
 
