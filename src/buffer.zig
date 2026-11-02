@@ -52,11 +52,13 @@ pub const Buffer = struct {
 
         try device.bindBufferMemory(buffer, memory, 0);
 
+        const can_map = properties.intersect(.{ .host_visible = true }) ==
+            vk.MemoryPropertyFlags{ .host_visible = true };
         return Self{
             .size = size,
             .handle = buffer,
             .device_memory = memory,
-            .can_map = true,
+            .can_map = can_map,
             .owns_memory = true,
         };
     }
@@ -95,7 +97,7 @@ pub const Buffer = struct {
             .size = size,
             .handle = buffer,
             .device_memory = memory,
-            .can_map = true,
+            .can_map = false,
             .owns_memory = false,
         };
     }
@@ -180,7 +182,7 @@ pub const Buffer = struct {
 
     pub fn map(self: *Buffer, offset: u64, size: u64, device: vk.DeviceProxy) !void {
         std.debug.assert(self.can_map);
-        std.debug.assert(self.size >= size);
+        std.debug.assert(self.size >= size + offset);
 
         if (self.host_memory != null) {
             return error.IsStillMapped;
