@@ -86,7 +86,8 @@ pub const TutorialApp = struct {
         self.sc.deinit();
         self.gc.deinit();
 
-        _ = self.heap.reset(.free_all);
+        self.heap.deinit();
+        self.gpa.destroy(self.heap);
 
         self.deinitGlfw();
     }
@@ -130,10 +131,15 @@ pub const TutorialApp = struct {
 
         try gc.releaseTransportCommand(cmd_buf, fence);
 
+        const own_heap = try gpa.create(ArenaAllocator);
+        errdefer gpa.destroy(own_heap);
+
+        own_heap.* = .init(heap.allocator());
+
         return Self{
             .io = io,
             .gpa = gpa,
-            .heap = heap,
+            .heap = own_heap,
             .window = window,
             .gc = gc,
             .sc = sc,

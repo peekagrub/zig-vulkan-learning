@@ -194,6 +194,9 @@ pub const GraphicsContext = struct {
         dst_offset: vk.DeviceSize,
         cmd_buf: vk.CommandBufferProxy,
     ) !buffer.Buffer {
+        const allocator = self.heap.allocator();
+        defer _ = self.heap.deinit();
+
         const size = @sizeOf(SourceType) * src.len;
 
         if (self.staging_buffer == null) {
@@ -225,7 +228,7 @@ pub const GraphicsContext = struct {
             usage.merge(.{ .transfer_dst = true }),
             memory,
             dst_offset,
-            self.queue_allocation.getBufferFamiles(self.heap.allocator()) catch null,
+            self.queue_allocation.getBufferFamiles(allocator) catch null,
             self.device,
         );
         errdefer dest_buffer.deinit(self.device);
@@ -321,7 +324,7 @@ pub const GraphicsContext = struct {
                 field.@"2".merge(.{ .transfer_dst = true }),
                 memory,
                 offset,
-                self.queue_allocation.getBufferFamiles(self.heap.allocator()) catch null,
+                self.queue_allocation.getBufferFamiles(allocator) catch null,
                 self.device,
             );
 
@@ -403,8 +406,8 @@ pub const GraphicsContext = struct {
             .api_version = @backingInt(version),
         };
 
-        const extensions = try self.getRequiredInstanceExtensions();
-        const layers = self.getRecommendedLayers() catch &.{};
+        const extensions = try self.getRequiredInstanceExtensions(self.heap.allocator());
+        const layers = self.getRecommendedLayers(self.heap.allocator()) catch &.{};
 
         const InstanceCreateChain = struct { vk.InstanceCreateInfo, ?vk.DebugUtilsMessengerCreateInfoEXT };
         var create_info = InstanceCreateChain{
@@ -455,9 +458,7 @@ pub const GraphicsContext = struct {
         }
     }
 
-    fn getRequiredInstanceExtensions(self: *const Self) ![][*:0]const u8 {
-        const allocator = self.heap.allocator();
-
+    fn getRequiredInstanceExtensions(self: *const Self, allocator: Allocator) ![][*:0]const u8 {
         var extensions: std.ArrayList([*:0]const u8) = .empty;
 
         if (debug) {
@@ -549,7 +550,7 @@ pub const GraphicsContext = struct {
     }
 
     fn createLogicalDevice(self: *Self) !void {
-        const queues_create_info = try self.queue_allocation.getCreateInfo(self.heap);
+        const queues_create_info = try self.queue_allocation.getCreateInfo(self.heap.allocator());
         defer _ = self.heap.reset(.retain_capacity);
 
         const DeviceCreationChain = struct {
@@ -755,7 +756,7 @@ pub const GraphicsContext = struct {
             self.instance,
             self.physical_device,
             self.surface,
-            self.heap.allocator(),
+            allocator,
         );
 
         var graphics_pipeline_create_info = GraphicsPipelineCreateChain{
@@ -806,9 +807,7 @@ pub const GraphicsContext = struct {
         errdefer self.device.destroyCommandPool(self.transfer_command_pool, null);
     }
 
-    fn getRecommendedLayers(self: *const Self) ![][*:0]const u8 {
-        const allocator = self.heap.allocator();
-
+    fn getRecommendedLayers(self: *const Self, allocator: Allocator) ![][*:0]const u8 {
         var layers: std.ArrayList([*:0]const u8) = .empty;
 
         if (debug) {
@@ -888,9 +887,7 @@ pub const GraphicsContext = struct {
             return 120;
         }
 
-        fn getCreateInfo(self: *const QueueAllocation, heap: *ArenaAllocator) ![]vk.DeviceQueueCreateInfo {
-            const allocator = heap.allocator();
-
+        fn getCreateInfo(self: *const QueueAllocation, allocator: Allocator) ![]vk.DeviceQueueCreateInfo {
             var queues_creation_info: std.AutoArrayHashMapUnmanaged(u32, vk.DeviceQueueCreateInfo) = .empty;
             try queues_creation_info.ensureTotalCapacity(allocator, 3);
 
@@ -1031,6 +1028,7 @@ pub const GraphicsContext = struct {
 
     fn checkDeviceExtensions(self: *const Self, physical_device: vk.PhysicalDevice) !bool {
         const allocator = self.heap.allocator();
+        defer _ = self.heap.reset(.retain_capacity);
 
         const extensions = required_device_extensions;
 
@@ -1057,6 +1055,7 @@ pub const GraphicsContext = struct {
 
     fn findQueueFamilies(self: *const Self, physical_device: vk.PhysicalDevice) !?QueueAllocation {
         const allocator = self.heap.allocator();
+        defer _ = self.heap.reset(.retain_capacity);
 
         const queue_families = try self.instance.getPhysicalDeviceQueueFamilyPropertiesAlloc(physical_device, allocator);
 
