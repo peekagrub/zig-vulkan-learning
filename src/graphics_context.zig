@@ -1181,19 +1181,19 @@ fn validateStagingBufferTuple(tuple: anytype) void {
         @compileError(@typeName(@TypeOf(tuple)) ++ " has to be a tuple of tuples, got a " ++ @tagName(tuple_info));
     }
 
+    var buf: [32]u8 = undefined;
+
     inline for (tuple_info.@"struct".field_types, 0..) |field_type, i| {
         const field_info = @typeInfo(field_type);
         if (field_info != .@"struct" and field_info.@"struct".is_tuple) {
-            @compileError(@typeName(field_type) ++ " has to be a tuple, got a " ++ @tagName(field_info));
+            @compileError("tuple[" ++ try intToString(i, &buf) ++ "]: " ++
+                @typeName(field_type) ++ " has to be a tuple, got a " ++ @tagName(field_info));
         }
 
         if (field_info.@"struct".field_types.len != 3) {
-            comptime var buf: [20]u8 = undefined;
-
-            @compileError(@typeName(field_type) ++
-                " has to be a tuple with 3 fields, got a tuple with " ++
-                try intToString(field_info.@"struct".field_types.len, &buf) ++
-                " fields");
+            @compileError("tuple[" ++ try intToString(i, &buf) ++ "]: " ++
+                @typeName(field_type) ++ " has to be a tuple with 3 fields, got a tuple with " ++
+                try intToString(field_info.@"struct".field_types.len, &buf) ++ " fields");
         }
 
         const ArrayElemType = tuple[i][0];
@@ -1203,7 +1203,9 @@ fn validateStagingBufferTuple(tuple: anytype) void {
             switch (j) {
                 0 => {
                     if (tuple_field_info != .type) {
-                        @compileError(@typeName(tuple_field_type) ++
+                        @compileError("tuple[" ++ try intToString(i, &buf) ++ "]" ++
+                            "[" ++ try intToString(j, &buf) ++ "]: " ++
+                            @typeName(tuple_field_type) ++
                             " has to be a type, got a " ++
                             @tagName(tuple_field_info));
                     }
@@ -1215,7 +1217,9 @@ fn validateStagingBufferTuple(tuple: anytype) void {
                                 .one => blk: {
                                     const child_info = @typeInfo(ptr.child);
                                     if (child_info != .array) {
-                                        @compileError(@typeName(tuple_field_type) ++
+                                        @compileError("tuple[" ++ try intToString(i, &buf) ++ "]" ++
+                                            "[" ++ try intToString(j, &buf) ++ "]: " ++
+                                            @typeName(tuple_field_type) ++
                                             " has to be an slice, got a " ++
                                             @tagName(tuple_field_info));
                                     }
@@ -1223,28 +1227,36 @@ fn validateStagingBufferTuple(tuple: anytype) void {
                                 },
                                 .slice => ptr.child,
                                 else => {
-                                    @compileError(@typeName(tuple_field_type) ++
+                                    @compileError("tuple[" ++ try intToString(i, &buf) ++ "]" ++
+                                        "[" ++ try intToString(j, &buf) ++ "]: " ++
+                                        @typeName(tuple_field_type) ++
                                         " has to be an slice, got a " ++
                                         @tagName(tuple_field_info));
                                 },
                             };
                             if (Child != ArrayElemType) {
-                                @compileError(@typeName(tuple_field_type) ++
+                                @compileError("tuple[" ++ try intToString(i, &buf) ++ "]" ++
+                                    "[" ++ try intToString(j, &buf) ++ "]: " ++
+                                    @typeName(tuple_field_type) ++
                                     " has to be an slice of " ++
                                     @typeName(ArrayElemType) ++
                                     ", got a slice of " ++ @typeName(ptr.child));
                             }
                         },
                         else => {
-                            @compileError(@typeName(tuple_field_type) ++
-                                " has to be an array or slice, got a " ++
+                            @compileError("tuple[" ++ try intToString(i, &buf) ++ "]" ++
+                                "[" ++ try intToString(j, &buf) ++ "]: " ++
+                                @typeName(tuple_field_type) ++
+                                " has to be a slice, got a " ++
                                 @tagName(tuple_field_info));
                         },
                     }
                 },
                 2 => {
                     if (tuple_field_type != vk.BufferUsageFlags) {
-                        @compileError(@typeName(tuple_field_type) ++
+                        @compileError("tuple[" ++ try intToString(i, &buf) ++ "]" ++
+                            "[" ++ try intToString(j, &buf) ++ "]: " ++
+                            @typeName(tuple_field_type) ++
                             " has to be an " ++ @typeName(vk.BufferUsageFlags));
                     }
                 },
