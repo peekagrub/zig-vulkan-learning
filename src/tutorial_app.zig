@@ -1,5 +1,7 @@
 const std = @import("std");
+
 const vk = @import("vulkan");
+const glm = @import("glm").as(f32, .Vulkan);
 
 const glfw = @import("glfw.zig");
 const buffer = @import("buffer.zig");
@@ -13,6 +15,7 @@ const Swapchain = swapchain.Swapchain;
 const GraphicsContext = graphics_context.GraphicsContext;
 
 const Vertex = mesh.Vertex;
+const Instance = mesh.Instance;
 const Index = mesh.Index;
 
 const Io = std.Io;
@@ -22,16 +25,41 @@ const ArenaAllocator = std.heap.ArenaAllocator;
 const log = std.log.scoped(.app);
 
 pub const max_frames_in_flight = 2;
+
 const vertices = [_]Vertex{
-    .{ .pos = .{ 0.5, -0.5 }, .color = .{ 1, 1, 1 } },
-    .{ .pos = .{ 0.5, 0.5 }, .color = .{ 0, 0, 1 } },
-    .{ .pos = .{ -0.5, -0.5 }, .color = .{ 0, 1, 0 } },
-    .{ .pos = .{ -0.5, 0.5 }, .color = .{ 1, 0, 0 } },
+    // 0 - 3
+    .{ .pos = .{ -0.5, 0.5, 0.5 }, .color = .{ 0, 1, 1 } },
+    .{ .pos = .{ -0.5, -0.5, 0.5 }, .color = .{ 0, 0, 1 } },
+    .{ .pos = .{ 0.5, 0.5, 0.5 }, .color = .{ 1, 1, 1 } },
+    .{ .pos = .{ 0.5, -0.5, 0.5 }, .color = .{ 1, 0, 1 } },
+
+    // 4 - 5
+    .{ .pos = .{ 0.5, 0.5, -0.5 }, .color = .{ 1, 1, 0 } },
+    .{ .pos = .{ 0.5, -0.5, -0.5 }, .color = .{ 1, 0, 0 } },
+
+    // 6 - 7
+    .{ .pos = .{ -0.5, 0.5, -0.5 }, .color = .{ 0, 1, 0 } },
+    .{ .pos = .{ -0.5, -0.5, -0.5 }, .color = .{ 0, 0, 0 } },
 };
 
 const indices = [_]Index{
-    0, 1, 2,
-    3, 2, 1,
+    // front face
+    0, 1, 2, 1, 3, 2,
+
+    // right face
+    4, 2, 3, 4, 3, 5,
+
+    // back face
+    4, 5, 6, 5, 7, 6,
+
+    // right face
+    6, 7, 0, 1, 0, 7,
+
+    // top face
+    6, 0, 4, 0, 2, 4,
+
+    // bottom face
+    1, 7, 5, 1, 5, 3,
 };
 
 pub const TutorialApp = struct {
@@ -52,8 +80,11 @@ pub const TutorialApp = struct {
     cmd_buf_handles: []vk.CommandBuffer,
     cmd_buf_proxies: []vk.CommandBufferProxy,
 
-    buffer_memory: vk.DeviceMemory,
+    instance_count: u32,
+
+    data_memory: vk.DeviceMemory,
     vertex_buffer: Buffer,
+    instance_buffer: Buffer,
     index_buffer: Buffer,
 
     uniform_device_memory: vk.DeviceMemory,
@@ -87,9 +118,10 @@ pub const TutorialApp = struct {
         self.gc.device.freeMemory(self.uniform_device_memory, null);
 
         self.vertex_buffer.deinit(self.gc.device);
+        self.instance_buffer.deinit(self.gc.device);
         self.index_buffer.deinit(self.gc.device);
 
-        self.gc.device.freeMemory(self.buffer_memory, null);
+        self.gc.device.freeMemory(self.data_memory, null);
 
         self.deinitFences();
         self.gpa.free(self.draw_fences);
@@ -121,14 +153,16 @@ pub const TutorialApp = struct {
         var gc = try GraphicsContext.init(window, gpa, heap.allocator(), io);
         errdefer gc.deinit();
 
+        const instances = try createInstanceData(gpa, io);
+        defer gpa.free(instances);
+
         // zig fmt: off
-        const vertex_buffer, 
-        const index_buffer, 
-        const memory, 
+        const data_buffers, 
+        const data_memory, 
         const cmd_buf, 
         const fence = 
         // zig fmt: on
-            try createDataBuffers(&gc);
+            try createDataBuffers(&gc, instances);
 
         const uniform_buffers, const uniform_memory, const projection_data, const time_data = try createUniformBuffers(&gc, gpa);
 
@@ -166,9 +200,11 @@ pub const TutorialApp = struct {
             .draw_fences = draw_fences,
             .cmd_buf_handles = cmd_buf_handles,
             .cmd_buf_proxies = cmd_buf_proxies,
-            .buffer_memory = memory,
-            .vertex_buffer = vertex_buffer,
-            .index_buffer = index_buffer,
+            .instance_count = @intCast(instances.len),
+            .data_memory = data_memory,
+            .vertex_buffer = data_buffers[0],
+            .instance_buffer = data_buffers[1],
+            .index_buffer = data_buffers[2],
             .uniform_device_memory = uniform_memory,
             .projection_memory = projection_data,
             .time_memory = time_data,
@@ -189,7 +225,7 @@ pub const TutorialApp = struct {
         }
 
         glfw.windowHint(.client_api, .no_api);
-        glfw.windowHint(.resizable, false);
+        glfw.windowHint(.resizable, true);
 
         return glfw.Window.create(800, 600, "Vulkan App", null, null) catch |err| {
             glfwErrorLog(err, true, "glfwCreateWindow error: {s} with description: {s}");
@@ -215,7 +251,37 @@ pub const TutorialApp = struct {
         return .{ handles, proxies };
     }
 
-    fn createDataBuffers(gc: *GraphicsContext) !struct { Buffer, Buffer, vk.DeviceMemory, vk.CommandBuffer, vk.Fence } {
+    fn createInstanceData(allocator: Allocator, io: Io) ![]Instance {
+        var buf: [64 / 8]u8 = undefined;
+        io.random(&buf);
+
+        const seed: *align(1) u64 = @ptrCast(@alignCast(&buf));
+
+        var random_gen = std.Random.DefaultPrng.init(seed.*);
+        const random = random_gen.random();
+
+        const instance_count = random.intRangeAtMost(u32, 5, 20);
+        const instances = try allocator.alloc(Instance, instance_count);
+
+        for (instances) |*instance| {
+            const x = (random.float(f32) - 0.5) * 3;
+            const y = (random.float(f32) - 0.5) * 3;
+            const z = 0.1;
+            instance.* = .{
+                .pos = .{ x, y, z },
+                .axis = glm.Vec3.new(random.float(f32), random.float(f32), random.float(f32)).normalize(),
+                .angle = std.math.degreesToRadians((random.float(f32) * 2 - 1) * 180),
+                .scale = random.float(f32) / 2 + 0.5,
+            };
+        }
+
+        return instances;
+    }
+
+    fn createDataBuffers(
+        gc: *GraphicsContext,
+        instances: []Instance,
+    ) !struct { [3]Buffer, vk.DeviceMemory, vk.CommandBuffer, vk.Fence } {
         const copy_cmd_buf = try gc.obtainTransportCommand();
 
         try copy_cmd_buf.beginCommandBuffer(&vk.CommandBufferBeginInfo{ .flags = .{
@@ -228,8 +294,9 @@ pub const TutorialApp = struct {
         log.debug("creating vertex buffer of size 0x{x} for {} vertices", .{ vertices_size, vertices.len });
         log.debug("creating index buffer of size 0x{x} for {} indices", .{ indices_size, indices.len });
 
-        const data_buffers, const memory = try gc.stagingBufferInitCopyMultiple(.{
+        const data_buffers, const data_memory = try gc.stagingBufferInitCopyMultiple(.{
             .{ Vertex, &vertices, vk.BufferUsageFlags{ .vertex_buffer = true } },
+            .{ Instance, instances, vk.BufferUsageFlags{ .vertex_buffer = true } },
             .{ Index, &indices, vk.BufferUsageFlags{ .index_buffer = true } },
         }, .{ .device_local = true }, copy_cmd_buf);
 
@@ -237,9 +304,8 @@ pub const TutorialApp = struct {
         const fence = try gc.submitTransportCommand(copy_cmd_buf.handle);
 
         return .{
-            data_buffers[0],
-            data_buffers[1],
-            memory,
+            data_buffers,
+            data_memory,
             copy_cmd_buf.handle,
             fence,
         };
@@ -318,8 +384,13 @@ pub const TutorialApp = struct {
     fn runInner(self: *Self) !void {
         log.debug("Beginning rendering", .{});
 
+        const start_time = Io.Clock.Timestamp.now(self.io, .real);
+
         while (!self.window.shouldClose()) {
             glfw.pollEvents();
+
+            const time = start_time.untilNow(self.io);
+            const time_seconds: f32 = @as(f32, @floatFromInt(time.raw.toNanoseconds())) / std.time.ns_per_s;
 
             const index = self.frame_index % max_frames_in_flight;
 
@@ -348,7 +419,7 @@ pub const TutorialApp = struct {
             try self.gc.device.resetFences(&.{self.draw_fences[index]});
             try self.drawFrame(image, index);
 
-            self.time_memory[index].* = 0;
+            self.time_memory[index].* = time_seconds;
 
             try self.submitFrame(image.render_semaphore, index);
 
@@ -424,6 +495,7 @@ pub const TutorialApp = struct {
                 .extent = self.sc.swapchain_extent,
             }});
             cmd_proxy.bindVertexBuffers(0, &.{self.vertex_buffer.handle}, &.{0});
+            cmd_proxy.bindVertexBuffers(1, &.{self.instance_buffer.handle}, &.{0});
             cmd_proxy.bindIndexBuffer(self.index_buffer.handle, 0, .uint16);
             cmd_proxy.bindDescriptorSets2(&vk.BindDescriptorSetsInfo{
                 .stage_flags = .{ .vertex = true },
@@ -433,7 +505,7 @@ pub const TutorialApp = struct {
                 .p_descriptor_sets = &.{self.gc.descriptor_sets[index]},
             });
 
-            cmd_proxy.drawIndexed(indices.len, 1, 0, 0, 0);
+            cmd_proxy.drawIndexed(indices.len, self.instance_count, 0, 0, 0);
         }
 
         self.gc.transitionImageLayout(

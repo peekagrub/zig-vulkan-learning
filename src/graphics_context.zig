@@ -765,11 +765,17 @@ pub const GraphicsContext = struct {
             .p_name = "fragMain",
         } };
 
+        const bindings = [_]vk.VertexInputBindingDescription{
+            mesh.Vertex.binding_description,
+            mesh.Instance.binding_description,
+        };
+        const attributes = mesh.Vertex.attribute_description ++ mesh.Instance.attribute_description;
+
         const vertex_input_state = vk.PipelineVertexInputStateCreateInfo{
-            .vertex_binding_description_count = 1,
-            .p_vertex_binding_descriptions = &.{mesh.Vertex.binding_description},
-            .vertex_attribute_description_count = mesh.Vertex.attribute_description.len,
-            .p_vertex_attribute_descriptions = (&mesh.Vertex.attribute_description).ptr,
+            .vertex_binding_description_count = bindings.len,
+            .p_vertex_binding_descriptions = &bindings,
+            .vertex_attribute_description_count = attributes.len,
+            .p_vertex_attribute_descriptions = &attributes,
         };
 
         const input_assembly_state = vk.PipelineInputAssemblyStateCreateInfo{
@@ -786,8 +792,8 @@ pub const GraphicsContext = struct {
             .depth_clamp_enable = .false,
             .rasterizer_discard_enable = .false,
             .polygon_mode = .fill,
-            .cull_mode = .{},
-            .front_face = .clockwise,
+            .cull_mode = .{ .back = true },
+            .front_face = .counter_clockwise,
             .depth_bias_enable = .false,
             .depth_bias_constant_factor = 0,
             .depth_bias_clamp = 0,
