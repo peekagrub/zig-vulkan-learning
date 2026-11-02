@@ -204,7 +204,7 @@ pub const TutorialApp = struct {
         log.debug("creating vertex buffer of size 0x{x} for {} vertices", .{ vertices_size, vertices.len });
         log.debug("creating index buffer of size 0x{x} for {} indices", .{ indices_size, indices.len });
 
-        const buffers, const memory = try gc.stagingBufferCopyMuliple(.{
+        const vertex_buffer, const index_buffer, const memory = try gc.stagingBufferInitCopyMultiple(.{
             .{ Vertex, &vertices, vk.BufferUsageFlags{ .vertex_buffer = true } },
             .{ Index, &indices, vk.BufferUsageFlags{ .index_buffer = true } },
         }, .{ .device_local = true }, copy_cmd_buf);
@@ -213,8 +213,8 @@ pub const TutorialApp = struct {
         const fence = try gc.submitTransportCommand(copy_cmd_buf.handle);
 
         return .{
-            buffers[0],
-            buffers[1],
+            vertex_buffer,
+            index_buffer,
             memory,
             copy_cmd_buf.handle,
             fence,

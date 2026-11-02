@@ -184,79 +184,11 @@ pub const GraphicsContext = struct {
         command_buffer.pipelineBarrier2(&dependency_info);
     }
 
-    pub fn stagingBufferCopyAllocated(
-        self: *Self,
-        SourceType: type,
-        src: []const SourceType,
-        usage: vk.BufferUsageFlags,
-        memory: vk.DeviceMemory,
-        staging_offset: vk.DeviceSize,
-        dst_offset: vk.DeviceSize,
-        cmd_buf: vk.CommandBufferProxy,
-    ) !buffer.Buffer {
-        const allocator = self.heap.allocator();
-        defer _ = self.heap.deinit();
-
-        const size = @sizeOf(SourceType) * src.len;
-
-        if (self.staging_buffer == null) {
-            self.staging_buffer = try buffer.Buffer.init(
-                1024,
-                .{ .transfer_src = true },
-                .{ .host_visible = true, .host_coherent = true },
-                null,
-                self.instance,
-                self.physical_device,
-                self.device,
-            );
-        }
-
-        const staging_buffer = &(self.staging_buffer.?);
-
-        if (staging_buffer.size < size) {
-            return error.InsuffiecientMemory;
-        }
-
-        {
-            try staging_buffer.map(staging_offset, size, self.device);
-            defer staging_buffer.unmap(self.device);
-            try staging_buffer.copyTo(SourceType, src);
-        }
-
-        const dest_buffer = try buffer.Buffer.initAllocated(
-            size,
-            usage.merge(.{ .transfer_dst = true }),
-            memory,
-            dst_offset,
-            self.queue_allocation.getBufferFamiles(allocator) catch null,
-            self.device,
-        );
-        errdefer dest_buffer.deinit(self.device);
-
-        cmd_buf.copyBuffer2(&vk.CopyBufferInfo2{
-            .src_buffer = staging_buffer.handle,
-            .dst_buffer = dest_buffer.handle,
-            .region_count = 1,
-            .p_regions = &.{vk.BufferCopy2{
-                .src_offset = staging_offset,
-                .dst_offset = 0,
-                .size = size,
-            }},
-        });
-
-        return dest_buffer;
-    }
-
-    pub fn stagingBufferCopyMuliple(
+    pub fn bufferInitMultiple(
         self: *Self,
         tuple: anytype,
         properties: vk.MemoryPropertyFlags,
-        cmd_buf: vk.CommandBufferProxy,
-    ) !struct { []buffer.Buffer, vk.DeviceMemory } {
-        comptime {
-            validateStagingBufferTuple(tuple);
-        }
-
+    ) !MultipleBufferInit(tuple) {
         const allocator = self.heap.allocator();
         defer _ = self.heap.reset(.retain_capacity);
 
@@ -266,8 +198,63 @@ pub const GraphicsContext = struct {
         var total_usage = vk.BufferUsageFlags{ .transfer_dst = true };
 
         inline for (tuple, sizes) |field, *size| {
-            total_usage = total_usage.merge(field.@"2");
-            size.* = @sizeOf(field.@"0") * field.@"1".len;
+            total_usage = total_usage.merge(field[2]);
+            size.* = @sizeOf(field[0]) * field[1].len;
+            total_size += size.*;
+        }
+
+        const memory = try buffer.Buffer.allocateMemory(
+            sizes,
+            total_usage,
+            properties,
+            null,
+            self.instance,
+            self.physical_device,
+            self.device,
+        );
+
+        const buffers = try allocator.alloc(buffer.Buffer, tuple.len);
+        @memset(buffers, buffer.Buffer{});
+        errdefer {
+            for (buffers) |dest_buffer| {
+                if (dest_buffer.handle != .null) {
+                    dest_buffer.deinit(self.device);
+                }
+            }
+        }
+
+        var offset: vk.DeviceSize = 0;
+
+        inline for (tuple, sizes, buffers) |field, size, *buf| {
+            buf.* = try self.bufferInitAllocated(
+                size,
+                field[2].merge(.{ .transfer_dst = true }),
+                memory,
+                offset,
+            );
+            offset += size;
+        }
+
+        return initMultipleBuffer(MultipleBufferInit(tuple), buffers, memory);
+    }
+
+    pub fn stagingBufferInitCopyMultiple(
+        self: *Self,
+        comptime tuple: anytype,
+        properties: vk.MemoryPropertyFlags,
+        cmd_buf: vk.CommandBufferProxy,
+    ) !MultipleBufferInit(tuple) {
+        const allocator = self.heap.allocator();
+        defer _ = self.heap.reset(.retain_capacity);
+
+        const sizes = try allocator.alloc(vk.DeviceSize, tuple.len);
+
+        var total_size: vk.DeviceSize = 0;
+        var total_usage = vk.BufferUsageFlags{ .transfer_dst = true };
+
+        inline for (tuple, sizes) |field, *size| {
+            total_usage = total_usage.merge(field[2]);
+            size.* = @sizeOf(field[0]) * field[1].len;
             total_size += size.*;
         }
 
@@ -316,15 +303,15 @@ pub const GraphicsContext = struct {
             {
                 try staging_buffer.map(offset, size, self.device);
                 defer staging_buffer.unmap(self.device);
-                try staging_buffer.copyTo(field.@"0", field.@"1");
+                try staging_buffer.copyTo(field[0], field[1]);
             }
 
             dest_buffer.* = try buffer.Buffer.initAllocated(
                 size,
-                field.@"2".merge(.{ .transfer_dst = true }),
+                field[2].merge(.{ .transfer_dst = true }),
                 memory,
                 offset,
-                self.queue_allocation.getBufferFamiles(allocator) catch null,
+                try self.queue_allocation.getBufferFamiles(allocator),
                 self.device,
             );
 
@@ -341,7 +328,7 @@ pub const GraphicsContext = struct {
             offset += size;
         }
 
-        return .{ dest_buffers, memory };
+        return initMultipleBuffer(MultipleBufferInit(tuple), dest_buffers, memory);
     }
 
     fn initVulkan(self: *Self, window: *glfw.Window) !void {
@@ -437,12 +424,12 @@ pub const GraphicsContext = struct {
         util.chain_tuple(&create_info);
 
         if (debug) {
-            const p_next = @intFromPtr(create_info.@"0".p_next.?);
-            const p_debug = @intFromPtr(&create_info.@"1".?);
+            const p_next = @intFromPtr(create_info[0].p_next.?);
+            const p_debug = @intFromPtr(&create_info[1].?);
             std.debug.assert(p_next == p_debug);
         }
 
-        const instance = try self.vkb.createInstance(&create_info.@"0", null);
+        const instance = try self.vkb.createInstance(&create_info[0], null);
         const vki = try allocator.create(vk.InstanceWrapper);
         errdefer allocator.destroy(vki);
 
@@ -452,7 +439,7 @@ pub const GraphicsContext = struct {
 
         if (debug) {
             self.debug_Messenger = try self.instance.createDebugUtilsMessengerEXT(
-                &create_info.@"1".?,
+                &create_info[1].?,
                 null,
             );
         }
@@ -587,7 +574,7 @@ pub const GraphicsContext = struct {
         };
         util.chain_tuple(&device_creation_chain);
 
-        const device = try self.instance.createDevice(self.physical_device, &device_creation_chain.@"0", null);
+        const device = try self.instance.createDevice(self.physical_device, &device_creation_chain[0], null);
 
         const vkd = try self.gpa.create(vk.DeviceWrapper);
         errdefer self.gpa.destroy(vkd);
@@ -787,7 +774,7 @@ pub const GraphicsContext = struct {
 
         _ = try self.device.createGraphicsPipelines(
             .null,
-            &.{graphics_pipeline_create_info.@"0"},
+            &.{graphics_pipeline_create_info[0]},
             null,
             @ptrCast(&self.pipeline),
         );
@@ -992,7 +979,7 @@ pub const GraphicsContext = struct {
         };
         util.chain_tuple(&feature_chain);
 
-        self.instance.getPhysicalDeviceFeatures2(physical_device, &feature_chain.@"0");
+        self.instance.getPhysicalDeviceFeatures2(physical_device, &feature_chain[0]);
         // zig fmt: off
         const base, 
         const vulkan_11, 
@@ -1174,7 +1161,37 @@ fn intToString(int: u32, buf: []u8) ![]const u8 {
     return try std.fmt.bufPrint(buf, "{}", .{int});
 }
 
-fn validateStagingBufferTuple(tuple: anytype) void {
+fn MultipleBufferInit(comptime tuple: anytype) type {
+    validateStagingBufferTuple(tuple);
+    const buffer_fields: [tuple.len]type = @splat(buffer.Buffer);
+    const fields: [tuple.len + 1]type = buffer_fields ++ .{vk.DeviceMemory};
+
+    return @Tuple(&fields);
+}
+
+fn initMultipleBuffer(comptime MB: type, buffers: []const buffer.Buffer, memory: vk.DeviceMemory) MB {
+    const type_info = @typeInfo(MB);
+    if (type_info != .@"struct" and !type_info.@"struct".is_tuple) {
+        @compileError(@typeName(MB) ++ " has to be a tuple, got a " ++ @tagName(type_info));
+    }
+
+    var ret_val: MB = undefined;
+
+    inline for (
+        type_info.@"struct".field_types,
+        0..,
+    ) |field_type, i| {
+        if (field_type == vk.DeviceMemory) {
+            ret_val[i] = memory;
+        } else {
+            ret_val[i] = buffers[i];
+        }
+    }
+
+    return ret_val;
+}
+
+fn validateStagingBufferTuple(comptime tuple: anytype) void {
     const tuple_info = @typeInfo(@TypeOf(tuple));
 
     if (tuple_info != .@"struct" and tuple_info.@"struct".is_tuple) {
