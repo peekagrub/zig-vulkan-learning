@@ -116,6 +116,8 @@ pub const TutorialApp = struct {
         // zig fmt: on
             try createDataBuffers(&gc);
 
+        try gc.allocDescriptorSets(max_frames_in_flight);
+
         const cmd_buf_handles, const cmd_buf_proxies =
             try allocCommandBuffers(&gc, gc.device.wrapper, gpa);
 

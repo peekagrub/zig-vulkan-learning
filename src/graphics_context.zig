@@ -43,6 +43,10 @@ pub const GraphicsContext = struct {
     graphics_queue: vk.QueueProxy = undefined,
     transfer_queue: vk.QueueProxy = undefined,
 
+    descriptor_set_layout: vk.DescriptorSetLayout = .null,
+    descriptor_pool: vk.DescriptorPool = .null,
+    descriptor_sets: []vk.DescriptorSet = undefined,
+
     pipeline: vk.Pipeline = .null,
     pipeline_layout: vk.PipelineLayout = .null,
 
@@ -75,6 +79,34 @@ pub const GraphicsContext = struct {
 
         self.heap.deinit();
         self.gpa.destroy(self.heap);
+    }
+
+    pub fn allocDescriptorSets(self: *Self, comptime count: u32) !void {
+        try self.createDescriptorPool(count);
+        errdefer self.device.destroyDescriptorPool(self.descriptor_pool, null);
+
+        try self.createDescriptorSets(count);
+    }
+
+    pub fn updateUniformDescriptors(self: *const Self, buffers: []const vk.Buffer, size: vk.DeviceSize) void {
+        for (buffers, 0..) |buf, i| {
+            const buffer_info = vk.DescriptorBufferInfo{
+                .buffer = buf,
+                .offset = 0,
+                .range = size,
+            };
+            const descriptor_write = vk.WriteDescriptorSet{
+                .dst_set = self.descriptor_sets[i],
+                .dst_binding = 0,
+                .dst_array_element = 0,
+                .descriptor_count = 1,
+                .descriptor_type = .uniform_buffer,
+                .p_buffer_info = &.{buffer_info},
+                .p_image_info = &.{},
+                .p_texel_buffer_view = &.{},
+            };
+            self.device.updateDescriptorSets(&descriptor_write, null);
+        }
     }
 
     pub fn allocGraphicsCommandBuffers(self: *const Self, count: u32) ![]vk.CommandBuffer {
@@ -353,6 +385,9 @@ pub const GraphicsContext = struct {
             allocator.destroy(self.device.wrapper);
         }
 
+        try self.createDescriptorSetLayout();
+        errdefer self.device.destroyDescriptorSetLayout(self.descriptor_set_layout, null);
+
         try self.createGraphicsPipeline();
         errdefer {
             self.device.destroyPipeline(self.pipeline, null);
@@ -602,6 +637,46 @@ pub const GraphicsContext = struct {
         self.transfer_queue = .init(transfer_queue, self.device.wrapper);
     }
 
+    fn createDescriptorSetLayout(self: *Self) !void {
+        const bindings = [_]vk.DescriptorSetLayoutBinding{vk.DescriptorSetLayoutBinding{
+            .binding = 0,
+            .descriptor_type = .uniform_buffer,
+            .descriptor_count = 1,
+            .stage_flags = .{ .vertex = true },
+        }};
+
+        self.descriptor_set_layout = try self.device.createDescriptorSetLayout(&vk.DescriptorSetLayoutCreateInfo{
+            .binding_count = @intCast(bindings.len),
+            .p_bindings = &bindings,
+        }, null);
+    }
+
+    fn createDescriptorPool(self: *Self, comptime count: u32) !void {
+        const pool_sizes = [_]vk.DescriptorPoolSize{vk.DescriptorPoolSize{
+            .type = .uniform_buffer,
+            .descriptor_count = count,
+        }};
+
+        self.descriptor_pool = try self.device.createDescriptorPool(&vk.DescriptorPoolCreateInfo{
+            .max_sets = count,
+            .pool_size_count = @intCast(pool_sizes.len),
+            .p_pool_sizes = &pool_sizes,
+        }, null);
+    }
+
+    fn createDescriptorSets(self: *Self, comptime count: u32) !void {
+        const layouts: [count]vk.DescriptorSetLayout = @splat(self.descriptor_set_layout);
+
+        self.descriptor_sets = try self.gpa.alloc(vk.DescriptorSet, count);
+        errdefer self.gpa.free(self.descriptor_sets);
+
+        try self.device.allocateDescriptorSets(&vk.DescriptorSetAllocateInfo{
+            .descriptor_pool = self.descriptor_pool,
+            .descriptor_set_count = count,
+            .p_set_layouts = &layouts,
+        }, self.descriptor_sets.ptr);
+    }
+
     fn createGraphicsPipeline(self: *Self) !void {
         const allocator = self.heap.allocator();
         defer _ = self.heap.reset(.retain_capacity);
@@ -732,7 +807,10 @@ pub const GraphicsContext = struct {
             .p_dynamic_states = dynamic_states.ptr,
         };
 
-        self.pipeline_layout = try self.device.createPipelineLayout(&vk.PipelineLayoutCreateInfo{}, null);
+        self.pipeline_layout = try self.device.createPipelineLayout(&vk.PipelineLayoutCreateInfo{
+            .set_layout_count = 1,
+            .p_set_layouts = &.{self.descriptor_set_layout},
+        }, null);
 
         const GraphicsPipelineCreateChain = struct {
             vk.GraphicsPipelineCreateInfo,
@@ -1107,6 +1185,10 @@ pub const GraphicsContext = struct {
 
         self.device.destroyPipeline(self.pipeline, null);
         self.device.destroyPipelineLayout(self.pipeline_layout, null);
+
+        self.gpa.free(self.descriptor_sets);
+        self.device.destroyDescriptorPool(self.descriptor_pool, null);
+        self.device.destroyDescriptorSetLayout(self.descriptor_set_layout, null);
 
         self.device.destroyDevice(null);
         self.gpa.destroy(self.device.wrapper);
