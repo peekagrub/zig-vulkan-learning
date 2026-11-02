@@ -1,17 +1,63 @@
+struct ProjectionMatrices {
+  float4x4 model;
+  float4x4 view;
+  float4x4 proj;
+};
+ConstantBuffer<ProjectionMatrices> mvp;
+
+ConstantBuffer<float> time;
+
 struct VertexInput {
-  float2 pos;
+  float3 pos;
   float3 color;
+
+  float3 instancePos;
+  float3 axis;
+  float angle;
+  float scale;
 };
 
 struct VertexOutput {
   float3 color;
-  float4 sv_position : SV_Position;
+  float4 pos : SV_Position;
 };
 
 [shader("vertex")]
 VertexOutput vertMain(VertexInput input) {
   VertexOutput output;
-  output.sv_position = float4(input.pos, 0.0, 1.0);
+
+  float s = sin(input.angle * time);
+  float c = cos(input.angle * time);
+
+  float x = input.axis.x;
+  float y = input.axis.y;
+  float z = input.axis.z;
+
+  float4x4 rotation = { c + x * x * (1 - c),
+                        x * y * (1 - c) + z * s,
+                        x * z * (1 - c) - y * s,
+                        0,
+                        y * x * (1 - c) - z * s,
+                        c + y * y * (1 - c),
+                        y * z * (1 - c) + x * s,
+                        0,
+                        z * x * (1 - c) + y * s,
+                        z * y * (1 - c) - x * s,
+                        c + z * z * (1 - c),
+                        0,
+                        0,
+                        0,
+                        0,
+                        1 };
+
+  float4x4 scale = { input.scale, 0, 0,           0, 0, input.scale, 0, 0,
+                     0,           0, input.scale, 0, 0, 0,           0, 1 };
+
+  float4 local_pos = mul(rotation, mul(scale, float4(input.pos, 1)));
+
+  float4 pos = float4(local_pos.xyz + input.instancePos, 1);
+
+  output.pos = mul(mvp.proj, mul(mvp.view, mul(mvp.model, pos)));
   output.color = input.color;
   return output;
 }
