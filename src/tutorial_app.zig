@@ -443,7 +443,7 @@ pub const TutorialApp = struct {
 
         self.gc.transitionImageLayout(
             cmd_proxy,
-            image.image,
+            image.handle,
             .undefined,
             .color_attachment_optimal,
             .{ .color_attachment_output = true },
@@ -451,6 +451,20 @@ pub const TutorialApp = struct {
             .{ .color_attachment_output = true },
             .{ .color_attachment_write = true },
             .{ .color = true },
+            1,
+            0,
+        );
+
+        self.gc.transitionImageLayout(
+            cmd_proxy,
+            self.sc.depth_image.handle,
+            .undefined,
+            .depth_attachment_optimal,
+            .{ .early_fragment_tests = true, .late_fragment_tests = true },
+            .{ .depth_stencil_attachment_write = true },
+            .{ .early_fragment_tests = true, .late_fragment_tests = true },
+            .{ .depth_stencil_attachment_write = true },
+            .{ .depth = true },
             1,
             0,
         );
@@ -466,6 +480,17 @@ pub const TutorialApp = struct {
             .clear_value = .{ .color = .{ .float_32 = .{ 0, 0, 0, 0 } } },
         };
 
+        const depth_attachment = vk.RenderingAttachmentInfo{
+            .image_view = self.sc.depth_image_view,
+            .image_layout = .depth_attachment_optimal,
+            .resolve_mode = .{},
+            .resolve_image_view = .null,
+            .resolve_image_layout = .undefined,
+            .load_op = .clear,
+            .store_op = .dont_care,
+            .clear_value = .{ .depth_stencil = .{ .depth = 1, .stencil = 0 } },
+        };
+
         const render_info = vk.RenderingInfo{
             .render_area = .{
                 .offset = .{ .x = 0, .y = 0 },
@@ -475,6 +500,7 @@ pub const TutorialApp = struct {
             .view_mask = 0,
             .color_attachment_count = 1,
             .p_color_attachments = &.{color_attachment},
+            .p_depth_attachment = &depth_attachment,
         };
 
         {
@@ -510,7 +536,7 @@ pub const TutorialApp = struct {
 
         self.gc.transitionImageLayout(
             cmd_proxy,
-            image.image,
+            image.handle,
             .color_attachment_optimal,
             .present_src_khr,
             .{ .color_attachment_output = true },

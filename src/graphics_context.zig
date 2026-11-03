@@ -811,9 +811,9 @@ pub const GraphicsContext = struct {
         };
 
         const depth_stencil_state = vk.PipelineDepthStencilStateCreateInfo{
-            .depth_test_enable = .false,
-            .depth_write_enable = .false,
-            .depth_compare_op = .never,
+            .depth_test_enable = .true,
+            .depth_write_enable = .true,
+            .depth_compare_op = .less,
             .depth_bounds_test_enable = .false,
             .stencil_test_enable = .false,
             .front = .{
@@ -882,6 +882,8 @@ pub const GraphicsContext = struct {
             allocator,
         );
 
+        const depth_format = try findDepthFormat(self.instance, self.physical_device);
+
         var graphics_pipeline_create_info = GraphicsPipelineCreateChain{
             vk.GraphicsPipelineCreateInfo{
                 .stage_count = @intCast(shader_stages.len),
@@ -902,7 +904,7 @@ pub const GraphicsContext = struct {
                 .view_mask = 0,
                 .color_attachment_count = 1,
                 .p_color_attachment_formats = &.{surface_format.format},
-                .depth_attachment_format = .undefined,
+                .depth_attachment_format = depth_format,
                 .stencil_attachment_format = .undefined,
             },
         };
@@ -1259,6 +1261,76 @@ pub const GraphicsContext = struct {
         self.gpa.destroy(self.instance.wrapper);
     }
 };
+
+pub fn findDepthFormat(instance: vk.InstanceProxy, physical_device: vk.PhysicalDevice) !vk.Format {
+    return findSupportedFormat(instance, physical_device, &.{
+        .d32_sfloat, .d32_sfloat_s8_uint, .d24_unorm_s8_uint,
+    }, .optimal, .{ .depth_stencil_attachment = true }) catch |err| {
+        std.log.err("No supported depth format", .{});
+        return err;
+    };
+}
+
+fn findSupportedFormat(
+    instance: vk.InstanceProxy,
+    physical_device: vk.PhysicalDevice,
+    cannidates: []const vk.Format,
+    tiling: vk.ImageTiling,
+    features: vk.FormatFeatureFlags,
+) !vk.Format {
+    for (cannidates) |format| {
+        const props = instance.getPhysicalDeviceFormatProperties(physical_device, format);
+
+        const linear_features: vk.Flags = @bitCast(props.linear_tiling_features);
+        const optimal_features: vk.Flags = @bitCast(props.optimal_tiling_features);
+        const features_flags: vk.Flags = @bitCast(features);
+
+        if ((tiling == .linear and (linear_features & features_flags) == features_flags) or
+            tiling == .optimal and (optimal_features & features_flags) == features_flags)
+        {
+            return format;
+        }
+    } else {
+        return error.NoSupportedFormat;
+    }
+}
+
+pub fn allocateDeviceMemory(
+    requirments: vk.MemoryRequirements,
+    properties: vk.MemoryPropertyFlags,
+    instance: vk.InstanceProxy,
+    physical_device: vk.PhysicalDevice,
+    device: vk.DeviceProxy,
+) !vk.DeviceMemory {
+    return try device.allocateMemory(&vk.MemoryAllocateInfo{
+        .allocation_size = requirments.size,
+        .memory_type_index = try findMemoryType(
+            requirments.memory_type_bits,
+            properties,
+            instance,
+            physical_device,
+        ),
+    }, null);
+}
+
+fn findMemoryType(
+    type_filter: u32,
+    properties: vk.MemoryPropertyFlags,
+    instance: vk.InstanceProxy,
+    physical_device: vk.PhysicalDevice,
+) !u32 {
+    const memory_props = instance.getPhysicalDeviceMemoryProperties(physical_device);
+
+    for (memory_props.memory_types[0..memory_props.memory_type_count], 0..) |mem_type, i| {
+        if (type_filter & (@as(u32, 1) << @truncate(i)) != 0 and
+            mem_type.property_flags.contains(properties))
+        {
+            return @truncate(i);
+        }
+    } else {
+        return error.NoSuitableMemory;
+    }
+}
 
 fn debugMessageCallBack(
     message_severity: vk.DebugUtilsMessageSeverityFlagsEXT,

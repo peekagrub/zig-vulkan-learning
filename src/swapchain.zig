@@ -1,6 +1,7 @@
 const std = @import("std");
 const vk = @import("vulkan");
 
+const Image = @import("image.zig").Image;
 const graphics_context = @import("graphics_context.zig");
 
 const GraphicsContext = graphics_context.GraphicsContext;
@@ -35,6 +36,10 @@ pub const Swapchain = struct {
 
     image_index: u32 = 0,
     swap_images: []SwapImage = undefined,
+
+    depth_format: vk.Format = .undefined,
+    depth_image: Image = .{},
+    depth_image_view: vk.ImageView = .null,
 
     present_complete_semaphores: []vk.Semaphore = undefined,
 
@@ -85,6 +90,12 @@ pub const Swapchain = struct {
 
         try self.createSwapImages();
         errdefer self.deinitSwapImages();
+
+        try self.createDepthImage();
+        errdefer {
+            self.device.destroyImageView(self.depth_image_view, null);
+            self.depth_image.deinit(self.device);
+        }
 
         log.debug("Swapchain has {d} images", .{self.swap_images.len});
 
@@ -138,6 +149,9 @@ pub const Swapchain = struct {
             self.device.destroySemaphore(semaphore, null);
         }
         self.gpa.free(self.present_complete_semaphores);
+
+        self.device.destroyImageView(self.depth_image_view, null);
+        self.depth_image.deinit(self.device);
 
         self.deinitSwapImages();
         self.heap.deinit();
@@ -246,12 +260,52 @@ pub const Swapchain = struct {
             try swap_image.reuse(handle, self.surface_format.format, self.device);
         }
     }
+
+    fn createDepthImage(self: *Self) !void {
+        self.depth_format = try graphics_context.findDepthFormat(self.instance, self.physical_device);
+        self.depth_image = try Image.init(
+            .{
+                .width = self.swapchain_extent.width,
+                .height = self.swapchain_extent.height,
+                .depth = 1,
+            },
+            1,
+            .{ .@"1" = true },
+            self.depth_format,
+            .optimal,
+            .{ .depth_stencil_attachment = true },
+            .{ .device_local = true },
+            self.instance,
+            self.physical_device,
+            self.device,
+        );
+        errdefer self.depth_image.deinit(self.device);
+
+        self.depth_image_view = try self.device.createImageView(&vk.ImageViewCreateInfo{
+            .image = self.depth_image.handle,
+            .view_type = .@"2d",
+            .format = self.depth_format,
+            .components = .{
+                .r = .identity,
+                .g = .identity,
+                .b = .identity,
+                .a = .identity,
+            },
+            .subresource_range = .{
+                .aspect_mask = .{ .depth = true },
+                .base_mip_level = 0,
+                .level_count = 1,
+                .base_array_layer = 0,
+                .layer_count = 1,
+            },
+        }, null);
+    }
 };
 
 pub const SwapImage = struct {
     const Self = @This();
 
-    image: vk.Image,
+    handle: vk.Image,
     image_view: vk.ImageView,
     render_semaphore: vk.Semaphore,
 
@@ -279,7 +333,7 @@ pub const SwapImage = struct {
         const semaphore = try device.createSemaphore(&vk.SemaphoreCreateInfo{}, null);
 
         return Self{
-            .image = image,
+            .handle = image,
             .image_view = image_view,
             .render_semaphore = semaphore,
         };
@@ -306,7 +360,7 @@ pub const SwapImage = struct {
             },
         }, null);
 
-        self.image = image;
+        self.handle = image;
     }
 
     pub fn deinit(self: *const Self, device: vk.DeviceProxy) void {

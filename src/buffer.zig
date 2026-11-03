@@ -1,6 +1,7 @@
 const std = @import("std");
 const vk = @import("vulkan");
 
+const allocateDeviceMemory = @import("graphics_context.zig").allocateDeviceMemory;
 const log = std.log.scoped(.buffer);
 
 pub const Buffer = struct {
@@ -217,40 +218,3 @@ pub const Buffer = struct {
         }
     }
 };
-
-fn allocateDeviceMemory(
-    requirments: vk.MemoryRequirements,
-    properties: vk.MemoryPropertyFlags,
-    instance: vk.InstanceProxy,
-    physical_device: vk.PhysicalDevice,
-    device: vk.DeviceProxy,
-) !vk.DeviceMemory {
-    return try device.allocateMemory(&vk.MemoryAllocateInfo{
-        .allocation_size = requirments.size,
-        .memory_type_index = try findMemoryType(
-            requirments.memory_type_bits,
-            properties,
-            instance,
-            physical_device,
-        ),
-    }, null);
-}
-
-fn findMemoryType(
-    type_filter: u32,
-    properties: vk.MemoryPropertyFlags,
-    instance: vk.InstanceProxy,
-    physical_device: vk.PhysicalDevice,
-) !u32 {
-    const memory_props = instance.getPhysicalDeviceMemoryProperties(physical_device);
-
-    for (memory_props.memory_types[0..memory_props.memory_type_count], 0..) |mem_type, i| {
-        if (type_filter & (@as(u32, 1) << @truncate(i)) != 0 and
-            mem_type.property_flags.contains(properties))
-        {
-            return @truncate(i);
-        }
-    } else {
-        return error.NoSuitableMemory;
-    }
-}
