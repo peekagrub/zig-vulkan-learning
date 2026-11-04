@@ -12,6 +12,7 @@ const swapchain = @import("swapchain.zig");
 const debug = builtin.mode == .debug;
 
 const required_device_extensions = [_][:0]const u8{vk.device_extensions.khr_swapchain.name};
+var is_renderdoc = false;
 
 const log = std.log.scoped(.graphics_context);
 
@@ -581,7 +582,7 @@ pub const GraphicsContext = struct {
         const InstanceCreateChain = struct { vk.InstanceCreateInfo, ?vk.DebugUtilsMessengerCreateInfoEXT };
         var create_info = InstanceCreateChain{
             .{
-                .flags = .{ .enumerate_portability_khr = true },
+                .flags = .{ .enumerate_portability_khr = !is_renderdoc },
                 .p_application_info = &app_info,
                 .enabled_layer_count = @intCast(layers.len),
                 .pp_enabled_layer_names = layers.ptr,
@@ -630,13 +631,13 @@ pub const GraphicsContext = struct {
     fn getRequiredInstanceExtensions(self: *const Self, allocator: Allocator) ![][*:0]const u8 {
         var extensions: std.ArrayList([*:0]const u8) = .empty;
 
-        if (debug) {
-            try extensions.append(allocator, vk.instance_extensions.ext_debug_utils.name);
-        }
-
         try extensions.append(allocator, vk.instance_extensions.khr_portability_enumeration.name);
         try extensions.append(allocator, vk.instance_extensions.khr_get_surface_capabilities_2.name);
         try extensions.append(allocator, vk.instance_extensions.khr_surface_maintenance_1.name);
+
+        if (debug) {
+            try extensions.append(allocator, vk.instance_extensions.ext_debug_utils.name);
+        }
 
         const glfw_extensions = try glfw.getRequiredInstanceExtensions();
         try extensions.appendSlice(allocator, glfw_extensions);
@@ -667,10 +668,17 @@ pub const GraphicsContext = struct {
                 if (std.mem.eql(u8, ext_span, ext_prop_name)) {
                     break;
                 }
+            } else if (std.mem.eql(u8, ext_span, vk.instance_extensions.khr_portability_enumeration.name)) {
+                log.warn("Extension {s} is not supported", .{ext_span});
+                is_renderdoc = true;
             } else {
                 log.err("Extension {s} is not supported", .{ext_span});
                 return error.ExtensionNotSupported;
             }
+        }
+
+        if (is_renderdoc) {
+            _ = extensions.swapRemove(0);
         }
 
         return extensions.items;
