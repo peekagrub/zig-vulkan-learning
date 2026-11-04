@@ -158,6 +158,12 @@ pub const TutorialApp = struct {
     }
 
     fn initInner(gpa: Allocator, heap: *ArenaAllocator, io: Io) !Self {
+        const own_heap = try gpa.create(ArenaAllocator);
+        errdefer gpa.destroy(own_heap);
+        defer _ = own_heap.reset(.free_all);
+
+        own_heap.* = .init(heap.allocator());
+
         const window = try initGlfw();
 
         var gc = try GraphicsContext.init(window, gpa, heap.allocator(), io);
@@ -202,11 +208,6 @@ pub const TutorialApp = struct {
 
         try gc.releaseTransportCommand(tex_cmd_buf, tex_fence);
         try gc.releaseTransportCommand(buf_cmd_buf, buf_fence);
-
-        const own_heap = try gpa.create(ArenaAllocator);
-        errdefer gpa.destroy(own_heap);
-
-        own_heap.* = .init(heap.allocator());
 
         return Self{
             .io = io,
@@ -542,8 +543,7 @@ pub const TutorialApp = struct {
 
                     for (self.projection_memory) |ubd| {
                         ubd.update(
-                            @floatFromInt(self.sc.swapchain_extent.height),
-                            @floatFromInt(self.sc.swapchain_extent.height),
+                            self.sc.swapchain_extent,
                         );
                     }
                     continue;
@@ -565,8 +565,7 @@ pub const TutorialApp = struct {
 
                 for (self.projection_memory) |ubd| {
                     ubd.update(
-                        @floatFromInt(self.sc.swapchain_extent.height),
-                        @floatFromInt(self.sc.swapchain_extent.height),
+                        self.sc.swapchain_extent,
                     );
                 }
             }
@@ -575,7 +574,9 @@ pub const TutorialApp = struct {
 
     fn drawFrame(self: *Self, image: swapchain.SwapImage, index: u64) !void {
         const cmd_proxy = self.cmd_buf_proxies[index];
-        try cmd_proxy.beginCommandBuffer(&vk.CommandBufferBeginInfo{});
+        try cmd_proxy.beginCommandBuffer(&vk.CommandBufferBeginInfo{
+            .flags = .{ .one_time_submit = true },
+        });
 
         self.gc.transitionImageLayout(
             cmd_proxy,
