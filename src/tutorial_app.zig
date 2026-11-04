@@ -1,11 +1,13 @@
 const std = @import("std");
 
 const vk = @import("vulkan");
+const stbi = @import("stb_image");
 const glm = @import("glm").as(f32, .Vulkan);
 
 const glfw = @import("glfw.zig");
-const buffer = @import("buffer.zig");
 const mesh = @import("mesh.zig");
+const img = @import("image.zig");
+const buffer = @import("buffer.zig");
 const ub = @import("uniform_buffer.zig");
 const swapchain = @import("swapchain.zig");
 const graphics_context = @import("graphics_context.zig");
@@ -28,18 +30,18 @@ pub const max_frames_in_flight = 2;
 
 const vertices = [_]Vertex{
     // 0 - 3
-    .{ .pos = .{ -0.5, 0.5, 0.5 }, .color = .{ 0, 1, 1 } },
-    .{ .pos = .{ -0.5, -0.5, 0.5 }, .color = .{ 0, 0, 1 } },
-    .{ .pos = .{ 0.5, 0.5, 0.5 }, .color = .{ 1, 1, 1 } },
-    .{ .pos = .{ 0.5, -0.5, 0.5 }, .color = .{ 1, 0, 1 } },
+    .{ .pos = .{ -0.5, 0.5, 0.5 }, .color = .{ 0, 1, 1 }, .uv = .{ 0, 0 } },
+    .{ .pos = .{ -0.5, -0.5, 0.5 }, .color = .{ 0, 0, 1 }, .uv = .{ 0, 1 } },
+    .{ .pos = .{ 0.5, 0.5, 0.5 }, .color = .{ 1, 1, 1 }, .uv = .{ 1, 0 } },
+    .{ .pos = .{ 0.5, -0.5, 0.5 }, .color = .{ 1, 0, 1 }, .uv = .{ 1, 1 } },
 
     // 4 - 5
-    .{ .pos = .{ 0.5, 0.5, -0.5 }, .color = .{ 1, 1, 0 } },
-    .{ .pos = .{ 0.5, -0.5, -0.5 }, .color = .{ 1, 0, 0 } },
+    .{ .pos = .{ 0.5, 0.5, -0.5 }, .color = .{ 1, 1, 0 }, .uv = .{ 0, 0 } },
+    .{ .pos = .{ 0.5, -0.5, -0.5 }, .color = .{ 1, 0, 0 }, .uv = .{ 0, 1 } },
 
     // 6 - 7
-    .{ .pos = .{ -0.5, 0.5, -0.5 }, .color = .{ 0, 1, 0 } },
-    .{ .pos = .{ -0.5, -0.5, -0.5 }, .color = .{ 0, 0, 0 } },
+    .{ .pos = .{ -0.5, 0.5, -0.5 }, .color = .{ 0, 1, 0 }, .uv = .{ 1, 0 } },
+    .{ .pos = .{ -0.5, -0.5, -0.5 }, .color = .{ 0, 0, 0 }, .uv = .{ 1, 1 } },
 };
 
 const indices = [_]Index{
@@ -82,6 +84,10 @@ pub const TutorialApp = struct {
 
     instance_count: u32,
 
+    texture: img.Image,
+    texture_view: vk.ImageView,
+    sampler: vk.Sampler,
+
     data_memory: vk.DeviceMemory,
     vertex_buffer: Buffer,
     instance_buffer: Buffer,
@@ -121,6 +127,10 @@ pub const TutorialApp = struct {
         self.instance_buffer.deinit(self.gc.device);
         self.index_buffer.deinit(self.gc.device);
 
+        self.gc.device.destroySampler(self.sampler, null);
+        self.gc.device.destroyImageView(self.texture_view, null);
+        self.texture.deinit(self.gc.device);
+
         self.gc.device.freeMemory(self.data_memory, null);
 
         self.deinitFences();
@@ -156,11 +166,13 @@ pub const TutorialApp = struct {
         const instances = try createInstanceData(gpa, io);
         defer gpa.free(instances);
 
+        const texture, const texture_view, const sampler, const tex_cmd_buf, const tex_fence = try createTextureResources(&gc);
+
         // zig fmt: off
         const data_buffers, 
         const data_memory, 
-        const cmd_buf, 
-        const fence = 
+        const buf_cmd_buf, 
+        const buf_fence = 
         // zig fmt: on
             try createDataBuffers(&gc, instances);
 
@@ -169,6 +181,11 @@ pub const TutorialApp = struct {
         try gc.allocDescriptorSets(max_frames_in_flight);
         gc.updateUniformDescriptors(uniform_buffers[0..max_frames_in_flight], 0);
         gc.updateUniformDescriptors(uniform_buffers[max_frames_in_flight..], 1);
+
+        const samplers: [max_frames_in_flight]vk.Sampler = @splat(sampler);
+        const texture_views: [max_frames_in_flight]vk.ImageView = @splat(texture_view);
+
+        gc.updateSamplerDescriptors(&samplers, &texture_views, .combined_image_sampler, 2);
 
         const cmd_buf_handles, const cmd_buf_proxies =
             try allocCommandBuffers(&gc, gc.device.wrapper, gpa);
@@ -183,7 +200,8 @@ pub const TutorialApp = struct {
         );
         errdefer sc.deinit();
 
-        try gc.releaseTransportCommand(cmd_buf, fence);
+        try gc.releaseTransportCommand(tex_cmd_buf, tex_fence);
+        try gc.releaseTransportCommand(buf_cmd_buf, buf_fence);
 
         const own_heap = try gpa.create(ArenaAllocator);
         errdefer gpa.destroy(own_heap);
@@ -201,6 +219,9 @@ pub const TutorialApp = struct {
             .cmd_buf_handles = cmd_buf_handles,
             .cmd_buf_proxies = cmd_buf_proxies,
             .instance_count = @intCast(instances.len),
+            .texture = texture,
+            .texture_view = texture_view,
+            .sampler = sampler,
             .data_memory = data_memory,
             .vertex_buffer = data_buffers[0],
             .instance_buffer = data_buffers[1],
@@ -360,6 +381,108 @@ pub const TutorialApp = struct {
         time_data[1] = @ptrCast(@alignCast(data + aligned_sizes[0] + aligned_sizes[1] + aligned_sizes[2]));
 
         return .{ uniform_buffers, uniform_memory, projection_matrix_data, time_data };
+    }
+
+    fn createTextureResources(gc: *GraphicsContext) !struct {
+        img.Image,
+        vk.ImageView,
+        vk.Sampler,
+        vk.CommandBuffer,
+        vk.Fence,
+    } {
+        var tex_width: c_int = undefined;
+        var tex_height: c_int = undefined;
+        var tex_channels: c_int = undefined;
+
+        const texture_path = "./textures/eepy_grumbchu.jpg";
+
+        const pixels: ?[*]stbi.stbi_uc = stbi.stbi_load(
+            texture_path,
+            &tex_width,
+            &tex_height,
+            &tex_channels,
+            stbi.STBI_rgb_alpha,
+        );
+        defer (stbi.stbi_image_free(pixels));
+        if (pixels == null) {
+            log.err("Image failed with reason: '{s}'", .{stbi.stbi_failure_reason()});
+            return error.ImageLoadFailed;
+        }
+
+        const img_width: u32 = @intCast(tex_width);
+        const img_height: u32 = @intCast(tex_height);
+
+        const image_size: vk.DeviceSize = img_width * img_height * stbi.STBI_rgb_alpha;
+
+        const copy_cmd_buf = try gc.obtainTransportCommand();
+
+        try copy_cmd_buf.beginCommandBuffer(&vk.CommandBufferBeginInfo{ .flags = .{
+            .one_time_submit = true,
+        } });
+
+        const image = try gc.stagingImageInit(
+            pixels.?[0..image_size],
+            .{ .width = img_width, .height = img_height, .depth = 1 },
+            1,
+            .r8g8b8a8_srgb,
+            .optimal,
+            .{ .transfer_dst = true, .transfer_src = true, .sampled = true },
+            .{ .device_local = true },
+            copy_cmd_buf,
+        );
+        errdefer image.deinit(gc.device);
+
+        try copy_cmd_buf.endCommandBuffer();
+        const fence = try gc.submitTransportCommand(copy_cmd_buf.handle);
+
+        const image_view = try gc.device.createImageView(&vk.ImageViewCreateInfo{
+            .image = image.handle,
+            .view_type = .@"2d",
+            .format = .r8g8b8a8_srgb,
+            .components = .{
+                .r = .identity,
+                .g = .identity,
+                .b = .identity,
+                .a = .identity,
+            },
+            .subresource_range = .{
+                .aspect_mask = .{ .color = true },
+                .base_mip_level = 0,
+                .level_count = 1,
+                .base_array_layer = 0,
+                .layer_count = 1,
+            },
+        }, null);
+        errdefer gc.device.destroyImageView(image_view, null);
+
+        const properties = gc.instance.getPhysicalDeviceProperties(gc.physical_device);
+
+        const sampler = try gc.device.createSampler(&vk.SamplerCreateInfo{
+            .mag_filter = .linear,
+            .min_filter = .linear,
+            .mipmap_mode = .linear,
+            .address_mode_u = .repeat,
+            .address_mode_v = .repeat,
+            .address_mode_w = .repeat,
+            .mip_lod_bias = 0,
+            .anisotropy_enable = .true,
+            .max_anisotropy = properties.limits.max_sampler_anisotropy,
+            .compare_enable = .false,
+            .compare_op = .never,
+            .min_lod = 0,
+            .max_lod = 0,
+            .border_color = .int_opaque_black,
+            .unnormalized_coordinates = .false,
+        }, null);
+        errdefer gc.device.destroySampler(sampler, null);
+
+        return .{
+            image,
+            image_view,
+            sampler,
+            copy_cmd_buf.handle,
+            fence,
+        };
     }
 
     fn allocDrawFences(device: *const vk.DeviceProxy, allocator: Allocator) ![]vk.Fence {

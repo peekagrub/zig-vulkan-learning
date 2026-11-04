@@ -1,8 +1,33 @@
 const std = @import("std");
 
+const Translator = @import("translate_c").Translator;
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+
+    const translate_c = b.dependency("translate_c", .{});
+
+    const stb_image_header: Translator = .init(translate_c, .{
+        .c_source_file = b.dependency("stb", .{}).path("stb_image.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+
+    const c_dep_impl = b.addLibrary(.{
+        .root_module = b.createModule(.{
+            .link_libc = true,
+            .target = target,
+            .optimize = optimize,
+        }),
+        .name = "c_deps_impl",
+    });
+
+    c_dep_impl.root_module.addCSourceFile(.{ .file = b.addWriteFiles().add("stb_image.c",
+        \\#define STB_IMAGE_IMPLEMENTATION
+        \\#include "stb_image.h"
+    ) });
+    c_dep_impl.root_module.addIncludePath(b.dependency("stb", .{}).path(""));
 
     const exe = b.addExecutable(.{
         .name = "zig_vulkan_learning",
@@ -10,8 +35,14 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
+            .imports = &.{.{
+                .name = "stb_image",
+                .module = stb_image_header.mod,
+            }},
         }),
     });
+
+    exe.root_module.linkLibrary(c_dep_impl);
 
     const zig_glm = b.dependency("zig_glm", .{});
     exe.root_module.addImport("glm", zig_glm.module("zig_glm"));
@@ -30,6 +61,7 @@ pub fn build(b: *std.Build) void {
     exe.root_module.linkLibrary(glfw.artifact("glfw"));
 
     compileShaders(b, exe.root_module, optimize != .debug);
+    copyAssets(b);
 
     b.installArtifact(exe);
 
@@ -40,6 +72,21 @@ pub fn build(b: *std.Build) void {
     run_step.dependOn(&run_cmd.step);
 
     run_cmd.step.dependOn(b.getInstallStep());
+}
+
+fn copyAssets(b: *std.Build) void {
+    copyTextures(b);
+}
+
+fn copyTextures(b: *std.Build) void {
+    const install = b.getInstallStep();
+    const install_textures = b.addInstallDirectory(.{
+        .source_dir = b.path("src/textures"),
+        .install_dir = .{ .bin = {} },
+        .install_subdir = "textures",
+    });
+
+    install.dependOn(&install_textures.step);
 }
 
 fn compileShaders(b: *std.Build, module: *std.Build.Module, embed: bool) void {

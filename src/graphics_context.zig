@@ -4,8 +4,9 @@ const vk = @import("vulkan");
 
 const glfw = @import("glfw.zig");
 const util = @import("util.zig");
-const buffer = @import("buffer.zig");
 const mesh = @import("mesh.zig");
+const buffer = @import("buffer.zig");
+const img = @import("image.zig");
 const swapchain = @import("swapchain.zig");
 
 const debug = builtin.mode == .debug;
@@ -110,7 +111,15 @@ pub const GraphicsContext = struct {
         }
     }
 
-    pub fn updateSamplerDescriptors(self: *const Self, samplers: []vk.Sampler, image_views: []vk.ImageView, descriptor_type: vk.DescriptorType, binding: u32) void {
+    pub fn updateSamplerDescriptors(
+        self: *const Self,
+        samplers: []const vk.Sampler,
+        image_views: []const vk.ImageView,
+        descriptor_type: vk.DescriptorType,
+        binding: u32,
+    ) void {
+        std.debug.assert(samplers.len == image_views.len);
+
         for (samplers, image_views, 0..) |sampler, image_view, i| {
             self.device.updateDescriptorSets(
                 &.{vk.WriteDescriptorSet{
@@ -401,6 +410,106 @@ pub const GraphicsContext = struct {
         return .{ dest_buffers, memory };
     }
 
+    pub fn stagingImageInit(
+        self: *Self,
+        pixels: []const u8,
+        image_extent: vk.Extent3D,
+        mip_levels: u32,
+        format: vk.Format,
+        tiling: vk.ImageTiling,
+        usage: vk.ImageUsageFlags,
+        properties: vk.MemoryPropertyFlags,
+        cmd_buf: vk.CommandBufferProxy,
+    ) !img.Image {
+        if (self.staging_buffer == null) {
+            const buf_block_size = 1024;
+            self.staging_buffer = try buffer.Buffer.init(
+                pixels.len + buf_block_size - (pixels.len % buf_block_size),
+                .{ .transfer_src = true },
+                .{ .host_visible = true, .host_coherent = true },
+                &.{self.queue_allocation.transfer_queue.family},
+                self.instance,
+                self.physical_device,
+                self.device,
+            );
+        }
+
+        const staging_buffer = &(self.staging_buffer.?);
+
+        if (staging_buffer.size < pixels.len) {
+            return error.InsuffiecientMemory;
+        }
+
+        {
+            try staging_buffer.map(0, pixels.len, self.device);
+            defer staging_buffer.unmap(self.device);
+
+            try staging_buffer.copyTo(u8, pixels);
+        }
+
+        const image = try img.Image.init(
+            image_extent,
+            mip_levels,
+            .{ .@"1" = true },
+            format,
+            tiling,
+            usage,
+            properties,
+            self.instance,
+            self.physical_device,
+            self.device,
+        );
+        errdefer image.deinit(self.device);
+
+        self.transitionImageLayout(
+            cmd_buf,
+            image.handle,
+            .undefined,
+            .transfer_dst_optimal,
+            .{},
+            .{},
+            .{ .copy = true },
+            .{ .transfer_write = true },
+            .{ .color = true },
+            mip_levels,
+            0,
+        );
+        cmd_buf.copyBufferToImage2(&vk.CopyBufferToImageInfo2{
+            .src_buffer = staging_buffer.handle,
+            .dst_image = image.handle,
+            .dst_image_layout = .transfer_dst_optimal,
+            .region_count = 1,
+            .p_regions = &.{vk.BufferImageCopy2{
+                .buffer_offset = 0,
+                .buffer_row_length = 0,
+                .buffer_image_height = 0,
+                .image_subresource = .{
+                    .aspect_mask = .{ .color = true },
+                    .mip_level = 0,
+                    .base_array_layer = 0,
+                    .layer_count = 1,
+                },
+                .image_offset = .{ .x = 0, .y = 0, .z = 0 },
+                .image_extent = image_extent,
+            }},
+        });
+        self.transitionImageLayout(
+            cmd_buf,
+            image.handle,
+            .transfer_dst_optimal,
+            .shader_read_only_optimal,
+            .{ .copy = true },
+            .{ .transfer_write = true },
+            .{ .fragment_shader = true },
+            .{ .shader_sampled_read = true },
+            .{ .color = true },
+            mip_levels,
+            0,
+        );
+
+        return image;
+    }
+
     fn initVulkan(self: *Self, window: *glfw.Window) !void {
         const allocator = self.gpa;
 
@@ -676,20 +785,22 @@ pub const GraphicsContext = struct {
     }
 
     fn createDescriptorSetLayout(self: *Self) !void {
-        const bindings = [_]vk.DescriptorSetLayoutBinding{
-            vk.DescriptorSetLayoutBinding{
-                .binding = 0,
-                .descriptor_type = .uniform_buffer,
-                .descriptor_count = 1,
-                .stage_flags = .{ .vertex = true },
-            },
-            vk.DescriptorSetLayoutBinding{
-                .binding = 1,
-                .descriptor_type = .uniform_buffer,
-                .descriptor_count = 1,
-                .stage_flags = .{ .vertex = true },
-            },
-        };
+        const bindings = [_]vk.DescriptorSetLayoutBinding{ vk.DescriptorSetLayoutBinding{
+            .binding = 0,
+            .descriptor_type = .uniform_buffer,
+            .descriptor_count = 1,
+            .stage_flags = .{ .vertex = true },
+        }, vk.DescriptorSetLayoutBinding{
+            .binding = 1,
+            .descriptor_type = .uniform_buffer,
+            .descriptor_count = 1,
+            .stage_flags = .{ .vertex = true },
+        }, vk.DescriptorSetLayoutBinding{
+            .binding = 2,
+            .descriptor_type = .combined_image_sampler,
+            .descriptor_count = 1,
+            .stage_flags = .{ .fragment = true },
+        } };
 
         self.descriptor_set_layout = try self.device.createDescriptorSetLayout(&vk.DescriptorSetLayoutCreateInfo{
             .binding_count = @intCast(bindings.len),
@@ -698,16 +809,16 @@ pub const GraphicsContext = struct {
     }
 
     fn createDescriptorPool(self: *Self, comptime count: u32) !void {
-        const pool_sizes = [_]vk.DescriptorPoolSize{
-            vk.DescriptorPoolSize{
-                .type = .uniform_buffer,
-                .descriptor_count = count,
-            },
-            vk.DescriptorPoolSize{
-                .type = .uniform_buffer,
-                .descriptor_count = count,
-            },
-        };
+        const pool_sizes = [_]vk.DescriptorPoolSize{ vk.DescriptorPoolSize{
+            .type = .uniform_buffer,
+            .descriptor_count = count,
+        }, vk.DescriptorPoolSize{
+            .type = .uniform_buffer,
+            .descriptor_count = count,
+        }, vk.DescriptorPoolSize{
+            .type = .combined_image_sampler,
+            .descriptor_count = count,
+        } };
 
         self.descriptor_pool = try self.device.createDescriptorPool(&vk.DescriptorPoolCreateInfo{
             .max_sets = count,

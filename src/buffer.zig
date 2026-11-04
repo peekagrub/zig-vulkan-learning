@@ -211,8 +211,8 @@ pub const Buffer = struct {
             const dst: [*]SourceType = @ptrCast(@alignCast(memory));
             @memcpy(dst, src);
 
-            log.debug("Src: {any}", .{src});
-            log.debug("Dst: {any}", .{dst[0..src.len]});
+            log.debug("Src: {any}", .{src[0..@min(src.len, 20)]});
+            log.debug("Dst: {any}", .{dst[0..@min(src.len, 20)]});
         } else {
             return error.NoMappedMemory;
         }

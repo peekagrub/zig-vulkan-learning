@@ -12,6 +12,7 @@ const float3 = struct { f32, f32, f32 };
 pub const Vertex = struct {
     pos: float3,
     color: float3,
+    uv: float2,
 
     pub const binding_description = vk.VertexInputBindingDescription{
         .binding = 0,
