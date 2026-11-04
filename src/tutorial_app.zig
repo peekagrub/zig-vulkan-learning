@@ -461,8 +461,7 @@ pub const TutorialApp = struct {
             .{ .device_local = true },
             copy_cmd_buf,
         );
-        gc.transitionImageLayout(
-            copy_cmd_buf,
+        gc.transitionImageLayout(copy_cmd_buf, .{
             image.handle,
             .transfer_dst_optimal,
             .shader_read_only_optimal,
@@ -473,7 +472,7 @@ pub const TutorialApp = struct {
             .{ .color = true },
             1,
             0,
-        );
+        });
         errdefer image.deinit(gc.device);
 
         try copy_cmd_buf.endCommandBuffer();
@@ -554,6 +553,7 @@ pub const TutorialApp = struct {
         const start_time = Io.Clock.Timestamp.now(self.io, .real);
 
         while (!self.window.shouldClose()) {
+            _ = self.heap.reset(.retain_capacity);
             glfw.pollEvents();
 
             const time = start_time.untilNow(self.io);
@@ -608,33 +608,32 @@ pub const TutorialApp = struct {
             .flags = .{ .one_time_submit = true },
         });
 
-        self.gc.transitionImageLayout(
-            cmd_proxy,
-            image.handle,
-            .undefined,
-            .color_attachment_optimal,
-            .{ .color_attachment_output = true },
-            .{},
-            .{ .color_attachment_output = true },
-            .{ .color_attachment_write = true },
-            .{ .color = true },
-            1,
-            0,
-        );
-
-        self.gc.transitionImageLayout(
-            cmd_proxy,
-            self.sc.depth_image.handle,
-            .undefined,
-            .depth_attachment_optimal,
-            .{ .early_fragment_tests = true, .late_fragment_tests = true },
-            .{ .depth_stencil_attachment_write = true },
-            .{ .early_fragment_tests = true, .late_fragment_tests = true },
-            .{ .depth_stencil_attachment_write = true },
-            .{ .depth = true },
-            1,
-            0,
-        );
+        self.gc.transitionImageLayouts(cmd_proxy, &.{
+            .{
+                image.handle,
+                .undefined,
+                .color_attachment_optimal,
+                .{ .color_attachment_output = true },
+                .{},
+                .{ .color_attachment_output = true },
+                .{ .color_attachment_write = true },
+                .{ .color = true },
+                1,
+                0,
+            },
+            .{
+                self.sc.depth_image.handle,
+                .undefined,
+                .depth_attachment_optimal,
+                .{ .early_fragment_tests = true, .late_fragment_tests = true },
+                .{ .depth_stencil_attachment_write = true },
+                .{ .early_fragment_tests = true, .late_fragment_tests = true },
+                .{ .depth_stencil_attachment_write = true },
+                .{ .depth = true },
+                1,
+                0,
+            },
+        }, self.heap.allocator());
 
         const color_attachment = vk.RenderingAttachmentInfo{
             .image_view = image.image_view,
@@ -701,8 +700,7 @@ pub const TutorialApp = struct {
             cmd_proxy.drawIndexed(self.index_count, self.instance_count, 0, 0, 0);
         }
 
-        self.gc.transitionImageLayout(
-            cmd_proxy,
+        self.gc.transitionImageLayout(cmd_proxy, .{
             image.handle,
             .color_attachment_optimal,
             .present_src_khr,
@@ -713,7 +711,7 @@ pub const TutorialApp = struct {
             .{ .color = true },
             1,
             0,
-        );
+        });
 
         try cmd_proxy.endCommandBuffer();
     }

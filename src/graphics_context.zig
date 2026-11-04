@@ -208,34 +208,66 @@ pub const GraphicsContext = struct {
         return submit_fence;
     }
 
+    pub fn transitionImageLayouts(
+        self: *const Self,
+        command_buffer: vk.CommandBufferProxy,
+        infos: []const LayoutTransitionInfo,
+        allocator: Allocator,
+    ) void {
+        const barriers = allocator.alloc(vk.ImageMemoryBarrier2, infos.len) catch {
+            for (infos) |info| {
+                self.transitionImageLayout(command_buffer, info);
+            }
+            return;
+        };
+        defer allocator.free(barriers);
+
+        for (infos, barriers) |info, *barrier| {
+            barrier.* = vk.ImageMemoryBarrier2{
+                .src_stage_mask = info[3],
+                .src_access_mask = info[4],
+                .dst_stage_mask = info[5],
+                .dst_access_mask = info[6],
+                .old_layout = info[1],
+                .new_layout = info[2],
+                .src_queue_family_index = vk.QUEUE_FAMILY_IGNORED,
+                .dst_queue_family_index = vk.QUEUE_FAMILY_IGNORED,
+                .image = info[0],
+                .subresource_range = .{
+                    .aspect_mask = info[7],
+                    .base_mip_level = info[9],
+                    .level_count = info[8],
+                    .base_array_layer = 0,
+                    .layer_count = 1,
+                },
+            };
+        }
+
+        command_buffer.pipelineBarrier2(&vk.DependencyInfo{
+            .image_memory_barrier_count = @intCast(barriers.len),
+            .p_image_memory_barriers = barriers.ptr,
+        });
+    }
+
     pub fn transitionImageLayout(
         _: *const Self,
         command_buffer: vk.CommandBufferProxy,
-        image: vk.Image,
-        old_layout: vk.ImageLayout,
-        new_layout: vk.ImageLayout,
-        src_stage_mask: vk.PipelineStageFlags2,
-        src_access_mask: vk.AccessFlags2,
-        dst_stage_mask: vk.PipelineStageFlags2,
-        dst_access_mask: vk.AccessFlags2,
-        aspect_flags: vk.ImageAspectFlags,
-        mip_levels: u32,
-        mip_base: u32,
+        info: LayoutTransitionInfo,
     ) void {
         const barrier = vk.ImageMemoryBarrier2{
-            .src_stage_mask = src_stage_mask,
-            .src_access_mask = src_access_mask,
-            .dst_stage_mask = dst_stage_mask,
-            .dst_access_mask = dst_access_mask,
-            .old_layout = old_layout,
-            .new_layout = new_layout,
+            .src_stage_mask = info[3],
+            .src_access_mask = info[4],
+            .dst_stage_mask = info[5],
+            .dst_access_mask = info[6],
+            .old_layout = info[1],
+            .new_layout = info[2],
             .src_queue_family_index = vk.QUEUE_FAMILY_IGNORED,
             .dst_queue_family_index = vk.QUEUE_FAMILY_IGNORED,
-            .image = image,
+            .image = info[0],
             .subresource_range = .{
-                .aspect_mask = aspect_flags,
-                .base_mip_level = mip_base,
-                .level_count = mip_levels,
+                .aspect_mask = info[7],
+                .base_mip_level = info[9],
+                .level_count = info[8],
                 .base_array_layer = 0,
                 .layer_count = 1,
             },
@@ -462,8 +494,7 @@ pub const GraphicsContext = struct {
         );
         errdefer image.deinit(self.device);
 
-        self.transitionImageLayout(
-            cmd_buf,
+        self.transitionImageLayout(cmd_buf, .{
             image.handle,
             .undefined,
             .transfer_dst_optimal,
@@ -474,7 +505,7 @@ pub const GraphicsContext = struct {
             .{ .color = true },
             mip_levels,
             0,
-        );
+        });
         cmd_buf.copyBufferToImage2(&vk.CopyBufferToImageInfo2{
             .src_buffer = staging_buffer.handle,
             .dst_image = image.handle,
@@ -1360,9 +1391,26 @@ pub const GraphicsContext = struct {
     }
 };
 
+pub const LayoutTransitionInfo = struct {
+    vk.Image,
+    vk.ImageLayout,
+    vk.ImageLayout,
+    vk.PipelineStageFlags2,
+    vk.AccessFlags2,
+    vk.PipelineStageFlags2,
+    vk.AccessFlags2,
+    vk.ImageAspectFlags,
+    u32,
+    u32,
+};
+
 pub fn findDepthFormat(instance: vk.InstanceProxy, physical_device: vk.PhysicalDevice) !vk.Format {
     return findSupportedFormat(instance, physical_device, &.{
-        .d32_sfloat, .d32_sfloat_s8_uint, .d24_unorm_s8_uint,
+        .d16_unorm,
+        .d16_unorm_s8_uint,
+        .d24_unorm_s8_uint,
+        .d32_sfloat,
+        .d32_sfloat_s8_uint,
     }, .optimal, .{ .depth_stencil_attachment = true }) catch |err| {
         std.log.err("No supported depth format", .{});
         return err;
