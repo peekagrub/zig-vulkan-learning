@@ -10,7 +10,7 @@ ConstantBuffer<float> time;
 struct VertexInput {
   float3 pos;
   float3 color;
-  float2 uv;
+  float2 tex_coord;
 
   float3 instancePos;
   float3 axis;
@@ -21,7 +21,7 @@ struct VertexInput {
 struct VertexOutput {
   float4 pos : SV_Position;
   float3 color;
-  float2 uv;
+  float2 tex_coord;
 };
 
 [shader("vertex")]
@@ -61,7 +61,7 @@ VertexOutput vertMain(VertexInput input) {
 
   output.pos = mul(mvp.proj, mul(mvp.view, mul(mvp.model, pos)));
   output.color = input.color;
-  output.uv = input.uv;
+  output.tex_coord = input.tex_coord;
   return output;
 }
 
@@ -69,5 +69,5 @@ Sampler2D texture;
 
 [shader("fragment")]
 float4 fragMain(VertexOutput input) : SV_Target {
-  return float4(texture.Sample(input.uv).rgb * input.color, 1);
+  return texture.Sample(input.tex_coord);
 }

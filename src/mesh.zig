@@ -12,7 +12,7 @@ const float3 = struct { f32, f32, f32 };
 pub const Vertex = struct {
     pos: float3,
     color: float3,
-    uv: float2,
+    tex_coord: float2,
 
     pub const binding_description = vk.VertexInputBindingDescription{
         .binding = 0,
@@ -50,7 +50,7 @@ pub const Instance = struct {
     const last_location = attribute_description[attribute_description.len - 1].location;
 };
 
-pub const Index = u16;
+pub const Index = u32;
 
 fn generateAttribueDescription(VertexType: type, binding: comptime_int, location: comptime_int) AttributeDescriptionType(VertexType) {
     const type_info = @typeInfo(VertexType);
