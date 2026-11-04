@@ -430,6 +430,19 @@ pub const TutorialApp = struct {
             .{ .device_local = true },
             copy_cmd_buf,
         );
+        gc.transitionImageLayout(
+            copy_cmd_buf,
+            image.handle,
+            .transfer_dst_optimal,
+            .shader_read_only_optimal,
+            .{ .copy = true },
+            .{ .transfer_write = true },
+            .{ .fragment_shader = true },
+            .{ .shader_sampled_read = true },
+            .{ .color = true },
+            1,
+            0,
+        );
         errdefer image.deinit(gc.device);
 
         try copy_cmd_buf.endCommandBuffer();

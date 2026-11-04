@@ -494,19 +494,6 @@ pub const GraphicsContext = struct {
                 .image_extent = image_extent,
             }},
         });
-        self.transitionImageLayout(
-            cmd_buf,
-            image.handle,
-            .transfer_dst_optimal,
-            .shader_read_only_optimal,
-            .{ .copy = true },
-            .{ .transfer_write = true },
-            .{ .fragment_shader = true },
-            .{ .shader_sampled_read = true },
-            .{ .color = true },
-            mip_levels,
-            0,
-        );
 
         return image;
     }
@@ -733,7 +720,6 @@ pub const GraphicsContext = struct {
         const DeviceCreationChain = struct {
             vk.DeviceCreateInfo,
             vk.PhysicalDeviceFeatures2,
-            vk.PhysicalDeviceVulkan11Features,
             vk.PhysicalDeviceVulkan13Features,
             vk.PhysicalDeviceExtendedDynamicStateFeaturesEXT,
         };
@@ -750,9 +736,6 @@ pub const GraphicsContext = struct {
                     .sample_rate_shading = if (self.has_sample_rate_shading) .true else .false,
                     .sampler_anisotropy = if (self.has_anisotropy) .true else .false,
                 },
-            },
-            .{
-                .shader_draw_parameters = .true,
             },
             .{
                 .synchronization_2 = .true,
@@ -923,7 +906,7 @@ pub const GraphicsContext = struct {
         const multisampling_state = vk.PipelineMultisampleStateCreateInfo{
             .rasterization_samples = .{ .@"1" = true },
             .sample_shading_enable = .false,
-            .min_sample_shading = 0,
+            .min_sample_shading = 0.2,
             .p_sample_mask = null,
             .alpha_to_coverage_enable = .false,
             .alpha_to_one_enable = .false,
@@ -1017,7 +1000,7 @@ pub const GraphicsContext = struct {
                 .p_dynamic_state = &dynamic_state,
                 .layout = self.pipeline_layout,
                 .subpass = 0,
-                .base_pipeline_index = 0,
+                .base_pipeline_index = -1,
             },
             vk.PipelineRenderingCreateInfo{
                 .view_mask = 0,
@@ -1204,11 +1187,11 @@ pub const GraphicsContext = struct {
     };
 
     fn isDeviceSuitable(self: *const Self, physical_device: vk.PhysicalDevice) !?DeviceCanidate {
-        log.debug("Trying device: {p}", .{physical_device});
-
         var properties2: vk.PhysicalDeviceProperties2 = .{ .properties = undefined };
         self.instance.getPhysicalDeviceProperties2(physical_device, &properties2);
         const properties = properties2.properties;
+
+        log.debug("Trying device: {s}", .{properties.device_name});
 
         const supports_vulkan_1_3 = properties.api_version >= @backingInt(vk.API_VERSION_1_3);
         if (!supports_vulkan_1_3) {
@@ -1223,7 +1206,6 @@ pub const GraphicsContext = struct {
 
         const PhysicalDeviceFeatureChain = struct {
             vk.PhysicalDeviceFeatures2,
-            vk.PhysicalDeviceVulkan11Features,
             vk.PhysicalDeviceVulkan13Features,
             vk.PhysicalDeviceExtendedDynamicStateFeaturesEXT,
         };
@@ -1232,21 +1214,18 @@ pub const GraphicsContext = struct {
             .{ .features = undefined },
             .{},
             .{},
-            .{},
         };
         util.chain_tuple(&feature_chain);
 
         self.instance.getPhysicalDeviceFeatures2(physical_device, &feature_chain[0]);
         // zig fmt: off
         const base, 
-        const vulkan_11, 
         const vulkan_13, 
         const dynamic_state =
             feature_chain;
         // zig fmt: on
 
         const supports_required_features =
-            vulkan_11.shader_draw_parameters == .true and
             vulkan_13.dynamic_rendering == .true and
             vulkan_13.synchronization_2 == .true and
             dynamic_state.extended_dynamic_state == .true;
