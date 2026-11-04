@@ -75,6 +75,7 @@ pub const Swapchain = struct {
             gc.surface,
             heap.allocator(),
         );
+        log.debug("Surface format: {}", .{self.surface_format});
         _ = heap.reset(.retain_capacity);
 
         self.surface_present_mode = try findSurfacePresentMode(
@@ -83,6 +84,7 @@ pub const Swapchain = struct {
             gc.surface,
             heap.allocator(),
         );
+        log.debug("Surface present mode: {}", .{self.surface_present_mode});
         _ = heap.reset(.retain_capacity);
 
         try self.initRecycle(window_extent);
@@ -468,6 +470,7 @@ pub fn findSurfacePresentMode(
         surface,
         allocator,
     );
+    std.log.debug("Available present modes: {any}", .{present_modes});
 
     for (present_modes) |mode| {
         if (mode == .mailbox_khr) {

@@ -27,9 +27,10 @@ struct VertexOutput {
 [shader("vertex")]
 VertexOutput vertMain(VertexInput input) {
   VertexOutput output;
+  float angle = input.angle * time;
 
-  float s = sin(input.angle * time);
-  float c = cos(input.angle * time);
+  float s = sin(angle);
+  float c = cos(angle);
 
   float x = input.axis.x;
   float y = input.axis.y;
