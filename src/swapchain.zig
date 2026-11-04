@@ -112,6 +112,7 @@ pub const Swapchain = struct {
 
         try self.initRecycle(window_extent);
         try self.reuseSwapImages();
+        try self.reuseDepthImage();
     }
 
     pub fn acquireNextImage(self: *Swapchain, frame_index: usize) !SwapImage {
@@ -259,6 +260,48 @@ pub const Swapchain = struct {
         for (self.swap_images, handles) |*swap_image, handle| {
             try swap_image.reuse(handle, self.surface_format.format, self.device);
         }
+    }
+
+    fn reuseDepthImage(self: *Self) !void {
+        try self.depth_image.recreate(
+            .{
+                .width = self.swapchain_extent.width,
+                .height = self.swapchain_extent.height,
+                .depth = 1,
+            },
+            1,
+            .{ .@"1" = true },
+            self.depth_format,
+            .optimal,
+            .{ .depth_stencil_attachment = true },
+            .{ .device_local = true },
+            self.instance,
+            self.physical_device,
+            self.device,
+        );
+        errdefer self.depth_image.deinit(self.device);
+
+        if (self.depth_image_view != .null) {
+            self.device.destroyImageView(self.depth_image_view, null);
+        }
+        self.depth_image_view = try self.device.createImageView(&vk.ImageViewCreateInfo{
+            .image = self.depth_image.handle,
+            .view_type = .@"2d",
+            .format = self.depth_format,
+            .components = .{
+                .r = .identity,
+                .g = .identity,
+                .b = .identity,
+                .a = .identity,
+            },
+            .subresource_range = .{
+                .aspect_mask = .{ .depth = true },
+                .base_mip_level = 0,
+                .level_count = 1,
+                .base_array_layer = 0,
+                .layer_count = 1,
+            },
+        }, null);
     }
 
     fn createDepthImage(self: *Self) !void {
