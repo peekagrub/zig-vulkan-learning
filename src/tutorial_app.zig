@@ -60,8 +60,9 @@ pub const TutorialApp = struct {
     index_buffer: Buffer,
 
     uniform_device_memory: vk.DeviceMemory,
-    projection_memory: []*ub.ProjectionMatrices,
-    time_memory: []*ub.Time,
+    uniform_offsets: []vk.DeviceSize,
+    projection_offsets: []vk.DeviceSize,
+    time_offsets: []vk.DeviceSize,
     uniform_buffers: []Buffer,
 
     pub fn init(gpa: Allocator, heap: *ArenaAllocator, io: Io) !Self {
@@ -85,8 +86,7 @@ pub const TutorialApp = struct {
             buf.deinit(self.gc.device);
         }
         self.gpa.free(self.uniform_buffers);
-        self.gpa.free(self.projection_memory);
-        self.gpa.free(self.time_memory);
+        self.gpa.free(self.uniform_offsets);
         self.gc.device.freeMemory(self.uniform_device_memory, null);
 
         self.vertex_buffer.deinit(self.gc.device);
@@ -148,7 +148,19 @@ pub const TutorialApp = struct {
         // zig fmt: on
             try createDataBuffers(&gc, vertices, instances, indices);
 
-        const uniform_buffers, const uniform_memory, const projection_data, const time_data = try createUniformBuffers(&gc, gpa);
+        var sc = try Swapchain.init(
+            getFramebufferExtent(window),
+            &gc,
+            gpa,
+            heap.allocator(),
+        );
+        errdefer sc.deinit();
+
+        const uniform_buffers, const uniform_memory, const uniform_offsets = try createUniformBuffers(
+            &gc,
+            sc.swapchain_extent,
+            gpa,
+        );
 
         try gc.allocDescriptorSets(max_frames_in_flight);
         gc.updateUniformDescriptors(uniform_buffers[0..max_frames_in_flight], 0);
@@ -163,14 +175,6 @@ pub const TutorialApp = struct {
             try allocCommandBuffers(&gc, gc.device.wrapper, gpa);
 
         const draw_fences = try allocDrawFences(&gc.device, gpa);
-
-        var sc = try Swapchain.init(
-            getFramebufferExtent(window),
-            &gc,
-            gpa,
-            heap.allocator(),
-        );
-        errdefer sc.deinit();
 
         try gc.releaseTransportCommand(tex_cmd_buf, tex_fence);
         try gc.releaseTransportCommand(buf_cmd_buf, buf_fence);
@@ -195,8 +199,9 @@ pub const TutorialApp = struct {
             .instance_buffer = data_buffers[1],
             .index_buffer = data_buffers[2],
             .uniform_device_memory = uniform_memory,
-            .projection_memory = projection_data,
-            .time_memory = time_data,
+            .uniform_offsets = uniform_offsets,
+            .projection_offsets = uniform_offsets[0..max_frames_in_flight],
+            .time_offsets = uniform_offsets[max_frames_in_flight..],
             .uniform_buffers = uniform_buffers,
         };
     }
@@ -365,21 +370,18 @@ pub const TutorialApp = struct {
 
     fn createUniformBuffers(
         gc: *GraphicsContext,
+        swapchain_extent: vk.Extent2D,
         allocator: Allocator,
     ) !struct {
         []buffer.Buffer,
         vk.DeviceMemory,
-        []*ub.ProjectionMatrices,
-        []*ub.Time,
+        []vk.DeviceSize,
     } {
         const uniform_buffers = try allocator.alloc(buffer.Buffer, max_frames_in_flight * 2);
         errdefer allocator.free(uniform_buffers);
 
-        const projection_matrix_data = try allocator.alloc(*ub.ProjectionMatrices, max_frames_in_flight);
-        errdefer allocator.free(projection_matrix_data);
-
-        const time_data = try allocator.alloc(*ub.Time, max_frames_in_flight);
-        errdefer allocator.free(time_data);
+        const address_offsets = try allocator.alloc(vk.DeviceSize, max_frames_in_flight * 2);
+        errdefer allocator.free(address_offsets);
 
         const tuple_fields: [max_frames_in_flight * 2]type = @splat(@Tuple(&.{ vk.DeviceSize, vk.BufferUsageFlags }));
         const Tuple = @Tuple(&tuple_fields);
@@ -400,18 +402,38 @@ pub const TutorialApp = struct {
 
         @memcpy(uniform_buffers, &buffers);
 
+        var running_offset: vk.DeviceSize = 0;
+
+        for (address_offsets, aligned_sizes) |*offset, size| {
+            offset.* = running_offset;
+            running_offset += size;
+        }
+
         const data: [*]u8 = @ptrCast(@alignCast(try gc.device.mapMemory2(&vk.MemoryMapInfo{
             .memory = uniform_memory,
             .offset = 0,
             .size = (@sizeOf(ub.ProjectionMatrices) + @sizeOf(ub.Time)) * max_frames_in_flight,
         })));
-        projection_matrix_data[0] = @ptrCast(@alignCast(data));
-        projection_matrix_data[1] = @ptrCast(@alignCast(data + aligned_sizes[0]));
 
-        time_data[0] = @ptrCast(@alignCast(data + aligned_sizes[0] + aligned_sizes[1]));
-        time_data[1] = @ptrCast(@alignCast(data + aligned_sizes[0] + aligned_sizes[1] + aligned_sizes[2]));
+        for (address_offsets[0..max_frames_in_flight]) |offset| {
+            const projection_matrices: *ub.ProjectionMatrices = @ptrCast(@alignCast(
+                data + offset,
+            ));
+            projection_matrices.update(swapchain_extent);
+        }
 
-        return .{ uniform_buffers, uniform_memory, projection_matrix_data, time_data };
+        for (address_offsets[max_frames_in_flight..]) |offset| {
+            const time: *ub.Time = @ptrCast(@alignCast(data + offset));
+            time.* = 0;
+        }
+
+        gc.device.unmapMemory(uniform_memory);
+
+        return .{
+            uniform_buffers,
+            uniform_memory,
+            address_offsets,
+        };
     }
 
     fn createTextureResources(gc: *GraphicsContext) !struct {
@@ -571,11 +593,7 @@ pub const TutorialApp = struct {
                 if (err == error.OutOfDateKHR) {
                     try self.sc.recreate(getFramebufferExtent(self.window));
 
-                    for (self.projection_memory) |ubd| {
-                        ubd.update(
-                            self.sc.swapchain_extent,
-                        );
-                    }
+                    try self.updateProjectionBuffers();
                     continue;
                 } else return err;
             };
@@ -585,7 +603,7 @@ pub const TutorialApp = struct {
             try self.gc.device.resetFences(&.{self.draw_fences[index]});
             try self.drawFrame(image, index);
 
-            self.time_memory[index].* = time_seconds;
+            try self.updateTime(time_seconds, index);
 
             try self.submitFrame(image.render_semaphore, index);
 
@@ -593,13 +611,43 @@ pub const TutorialApp = struct {
             if (present_state == .suboptimal) {
                 try self.sc.recreate(getFramebufferExtent(self.window));
 
-                for (self.projection_memory) |ubd| {
-                    ubd.update(
-                        self.sc.swapchain_extent,
-                    );
-                }
+                try self.updateProjectionBuffers();
             }
         }
+    }
+
+    fn updateTime(self: *Self, time_seconds: f32, index: u64) !void {
+        const data = try self.gc.device.mapMemory(
+            self.uniform_device_memory,
+            self.time_offsets[index],
+            @sizeOf(ub.Time),
+            .{},
+        );
+
+        const time: *ub.Time = @ptrCast(@alignCast(data));
+        time.* = time_seconds;
+
+        self.gc.device.unmapMemory(self.uniform_device_memory);
+    }
+
+    fn updateProjectionBuffers(self: *Self) !void {
+        const data = try self.gc.device.mapMemory(
+            self.uniform_device_memory,
+            self.projection_offsets[0],
+            self.projection_offsets[self.projection_offsets.len - 1] + @sizeOf(ub.ProjectionMatrices),
+            .{},
+        );
+
+        const bytes: [*]u8 = @ptrCast(@alignCast(data));
+
+        for (self.projection_offsets) |offset| {
+            const projection_matrices: *ub.ProjectionMatrices = @ptrCast(@alignCast(
+                bytes + offset - self.projection_offsets[0],
+            ));
+            projection_matrices.update(self.sc.swapchain_extent);
+        }
+
+        self.gc.device.unmapMemory(self.uniform_device_memory);
     }
 
     fn drawFrame(self: *Self, image: swapchain.SwapImage, index: u64) !void {
