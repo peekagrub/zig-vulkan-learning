@@ -50,7 +50,7 @@ pub fn build(b: *std.Build) void {
     const vulkan = b.dependency("vulkan", .{
         .registry = b.dependency("vulkan_headers", .{}).path("registry/vk.xml"),
         .target = b.resolveTargetQuery(.{}),
-        .optimize = .fast,
+        .optimize = .debug,
     }).module("vulkan-zig");
     exe.root_module.addImport("vulkan", vulkan);
 
@@ -116,6 +116,8 @@ fn compileShaders(b: *std.Build, module: *std.Build.Module, embed: bool) void {
         "spirv_1_4",
         "-emit-spirv-directly",
         "-fvk-use-entrypoint-name",
+        "-g",
+        "-O2",
         "-entry",
         "vertMain",
         "-entry",
