@@ -419,7 +419,7 @@ pub fn findSurfaceFormat(
     allocator: Allocator,
 ) !vk.SurfaceFormatKHR {
     const preferred_formats = vk.SurfaceFormatKHR{
-        .format = .b8g8r8_srgb,
+        .format = .b8g8r8a8_srgb,
         .color_space = .srgb_nonlinear_khr,
     };
 
