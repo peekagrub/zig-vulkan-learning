@@ -60,6 +60,12 @@ pub fn build(b: *std.Build) void {
     });
     exe.root_module.linkLibrary(glfw.artifact("glfw"));
 
+    const obj = b.dependency("obj", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    exe.root_module.addImport("obj", obj.module("obj"));
+
     compileShaders(b, exe.root_module, optimize != .debug);
     copyAssets(b);
 
@@ -76,6 +82,7 @@ pub fn build(b: *std.Build) void {
 
 fn copyAssets(b: *std.Build) void {
     copyTextures(b);
+    copyModels(b);
 }
 
 fn copyTextures(b: *std.Build) void {
@@ -87,6 +94,17 @@ fn copyTextures(b: *std.Build) void {
     });
 
     install.dependOn(&install_textures.step);
+}
+
+fn copyModels(b: *std.Build) void {
+    const install = b.getInstallStep();
+    const install_models = b.addInstallDirectory(.{
+        .source_dir = b.path("src/models"),
+        .install_dir = .{ .bin = {} },
+        .install_subdir = "models",
+    });
+
+    install.dependOn(&install_models.step);
 }
 
 fn compileShaders(b: *std.Build, module: *std.Build.Module, embed: bool) void {

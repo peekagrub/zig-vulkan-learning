@@ -1,11 +1,12 @@
 const std = @import("std");
 
 const vk = @import("vulkan");
+const obj = @import("obj");
 const stbi = @import("stb_image");
 const glm = @import("glm").as(f32, .Vulkan);
 
 const glfw = @import("glfw.zig");
-const mesh = @import("mesh.zig");
+const mesh_zig = @import("mesh.zig");
 const img = @import("image.zig");
 const buffer = @import("buffer.zig");
 const ub = @import("uniform_buffer.zig");
@@ -16,9 +17,9 @@ const Buffer = buffer.Buffer;
 const Swapchain = swapchain.Swapchain;
 const GraphicsContext = graphics_context.GraphicsContext;
 
-const Vertex = mesh.Vertex;
-const Instance = mesh.Instance;
-const Index = mesh.Index;
+const Vertex = mesh_zig.Vertex;
+const Instance = mesh_zig.Instance;
+const Index = mesh_zig.Index;
 
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -27,42 +28,6 @@ const ArenaAllocator = std.heap.ArenaAllocator;
 const log = std.log.scoped(.app);
 
 pub const max_frames_in_flight = 2;
-
-const vertices = [_]Vertex{
-    // 0 - 3
-    .{ .pos = .{ -0.5, 0.5, 0.5 }, .color = .{ 0, 1, 1 }, .tex_coord = .{ 0, 0 } },
-    .{ .pos = .{ -0.5, -0.5, 0.5 }, .color = .{ 0, 0, 1 }, .tex_coord = .{ 0, 1 } },
-    .{ .pos = .{ 0.5, 0.5, 0.5 }, .color = .{ 1, 1, 1 }, .tex_coord = .{ 1, 0 } },
-    .{ .pos = .{ 0.5, -0.5, 0.5 }, .color = .{ 1, 0, 1 }, .tex_coord = .{ 1, 1 } },
-
-    // 4 - 5
-    .{ .pos = .{ 0.5, 0.5, -0.5 }, .color = .{ 1, 1, 0 }, .tex_coord = .{ 0, 0 } },
-    .{ .pos = .{ 0.5, -0.5, -0.5 }, .color = .{ 1, 0, 0 }, .tex_coord = .{ 0, 1 } },
-
-    // 6 - 7
-    .{ .pos = .{ -0.5, 0.5, -0.5 }, .color = .{ 0, 1, 0 }, .tex_coord = .{ 1, 0 } },
-    .{ .pos = .{ -0.5, -0.5, -0.5 }, .color = .{ 0, 0, 0 }, .tex_coord = .{ 1, 1 } },
-};
-
-const indices = [_]Index{
-    // front face
-    0, 1, 2, 1, 3, 2,
-
-    // right face
-    4, 2, 3, 4, 3, 5,
-
-    // back face
-    4, 5, 6, 5, 7, 6,
-
-    // right face
-    6, 7, 0, 1, 0, 7,
-
-    // top face
-    6, 0, 4, 0, 2, 4,
-
-    // bottom face
-    1, 7, 5, 1, 5, 3,
-};
 
 pub const TutorialApp = struct {
     const Self = @This();
@@ -82,11 +47,12 @@ pub const TutorialApp = struct {
     cmd_buf_handles: []vk.CommandBuffer,
     cmd_buf_proxies: []vk.CommandBufferProxy,
 
-    instance_count: u32,
-
     texture: img.Image,
     texture_view: vk.ImageView,
     sampler: vk.Sampler,
+
+    instance_count: u32,
+    index_count: u32,
 
     data_memory: vk.DeviceMemory,
     vertex_buffer: Buffer,
@@ -169,10 +135,10 @@ pub const TutorialApp = struct {
         var gc = try GraphicsContext.init(window, gpa, heap.allocator(), io);
         errdefer gc.deinit();
 
-        const instances = try createInstanceData(gpa, io);
-        defer gpa.free(instances);
-
         const texture, const texture_view, const sampler, const tex_cmd_buf, const tex_fence = try createTextureResources(&gc);
+
+        const instances = try createInstanceData(own_heap.allocator(), io);
+        const vertices, const indices = try loadModelData(own_heap.allocator(), io);
 
         // zig fmt: off
         const data_buffers, 
@@ -180,7 +146,7 @@ pub const TutorialApp = struct {
         const buf_cmd_buf, 
         const buf_fence = 
         // zig fmt: on
-            try createDataBuffers(&gc, instances);
+            try createDataBuffers(&gc, vertices, instances, indices);
 
         const uniform_buffers, const uniform_memory, const projection_data, const time_data = try createUniformBuffers(&gc, gpa);
 
@@ -220,6 +186,7 @@ pub const TutorialApp = struct {
             .cmd_buf_handles = cmd_buf_handles,
             .cmd_buf_proxies = cmd_buf_proxies,
             .instance_count = @intCast(instances.len),
+            .index_count = @intCast(indices.len),
             .texture = texture,
             .texture_view = texture_view,
             .sampler = sampler,
@@ -282,13 +249,13 @@ pub const TutorialApp = struct {
         var random_gen = std.Random.DefaultPrng.init(seed.*);
         const random = random_gen.random();
 
-        const instance_count = random.intRangeAtMost(u32, 5, 20);
+        const instance_count = random.intRangeAtMost(u32, 2, 5);
         const instances = try allocator.alloc(Instance, instance_count);
 
         for (instances) |*instance| {
             const x = (random.float(f32) - 0.5) * 3;
             const y = (random.float(f32) - 0.5) * 3;
-            const z = 0.1;
+            const z = (random.float(f32) - 0.5) * 3;
             instance.* = .{
                 .pos = .{ x, y, z },
                 .axis = glm.Vec3.new(random.float(f32), random.float(f32), random.float(f32)).normalize(),
@@ -300,9 +267,72 @@ pub const TutorialApp = struct {
         return instances;
     }
 
+    fn loadModelData(allocator: Allocator, io: Io) !struct { []Vertex, []Index } {
+        const model_path = "./models/viking_room.obj";
+
+        var model = blk: {
+            const model_file = try Io.Dir.openFile(Io.Dir.cwd(), io, model_path, .{ .mode = .read_only, .allow_directory = false });
+            defer model_file.close(io);
+
+            const model_file_stat = try model_file.stat(io);
+
+            var model_mmap = try model_file.createMemoryMap(io, .{
+                .len = model_file_stat.size,
+                .protection = .{ .read = true, .write = false },
+            });
+            defer model_mmap.destroy(io);
+
+            try model_mmap.read(io);
+
+            break :blk try obj.parseObj(allocator, model_mmap.memory);
+        };
+        defer model.deinit(allocator);
+
+        var unique_vertices = std.ArrayHashMapUnmanaged(Vertex, Index, HashVertexContex, true).empty;
+        defer unique_vertices.deinit(allocator);
+
+        try unique_vertices.ensureTotalCapacity(allocator, model.vertices.len >> 2);
+
+        var indices = std.ArrayListUnmanaged(Index).empty;
+        errdefer indices.deinit(allocator);
+
+        for (model.meshes) |mesh| {
+            for (mesh.indices) |index| {
+                const vertex = Vertex{
+                    .pos = .{
+                        model.vertices[3 * index.vertex.? + 0],
+                        model.vertices[3 * index.vertex.? + 1],
+                        model.vertices[3 * index.vertex.? + 2],
+                    },
+                    .tex_coord = .{
+                        model.tex_coords[2 * index.tex_coord.? + 0],
+                        model.tex_coords[2 * index.tex_coord.? + 1],
+                    },
+                    .color = .{ 1, 1, 1 },
+                };
+
+                const indices_size: u32 = @intCast(unique_vertices.count());
+                const result = unique_vertices.getOrPutAssumeCapacity(vertex);
+                if (!result.found_existing) {
+                    result.value_ptr.* = indices_size;
+                }
+                try indices.append(allocator, result.value_ptr.*);
+            }
+        }
+
+        var vertices = std.ArrayListUnmanaged(Vertex).empty;
+        errdefer vertices.deinit(allocator);
+
+        try vertices.appendSlice(allocator, unique_vertices.keys());
+
+        return .{ vertices.items, indices.items };
+    }
+
     fn createDataBuffers(
         gc: *GraphicsContext,
+        vertices: []Vertex,
         instances: []Instance,
+        indices: []Index,
     ) !struct { [3]Buffer, vk.DeviceMemory, vk.CommandBuffer, vk.Fence } {
         const copy_cmd_buf = try gc.obtainTransportCommand();
 
@@ -317,9 +347,9 @@ pub const TutorialApp = struct {
         log.debug("creating index buffer of size 0x{x} for {} indices", .{ indices_size, indices.len });
 
         const data_buffers, const data_memory = try gc.stagingBufferInitCopyMultiple(.{
-            .{ Vertex, &vertices, vk.BufferUsageFlags{ .vertex_buffer = true } },
+            .{ Vertex, vertices, vk.BufferUsageFlags{ .vertex_buffer = true } },
             .{ Instance, instances, vk.BufferUsageFlags{ .vertex_buffer = true } },
-            .{ Index, &indices, vk.BufferUsageFlags{ .index_buffer = true } },
+            .{ Index, indices, vk.BufferUsageFlags{ .index_buffer = true } },
         }, .{ .device_local = true }, copy_cmd_buf);
 
         try copy_cmd_buf.endCommandBuffer();
@@ -395,7 +425,7 @@ pub const TutorialApp = struct {
         var tex_height: c_int = undefined;
         var tex_channels: c_int = undefined;
 
-        const texture_path = "./textures/eepy_grumbchu.jpg";
+        const texture_path = "./textures/viking_room.png";
 
         const pixels: ?[*]stbi.stbi_uc = stbi.stbi_load(
             texture_path,
@@ -480,7 +510,7 @@ pub const TutorialApp = struct {
             .address_mode_w = .repeat,
             .mip_lod_bias = 0,
             .anisotropy_enable = .fromBool(gc.has_anisotropy),
-            .max_anisotropy = properties.limits.max_sampler_anisotropy,
+            .max_anisotropy = if (gc.has_anisotropy) properties.limits.max_sampler_anisotropy else 1,
             .compare_enable = .false,
             .compare_op = .never,
             .min_lod = 0,
@@ -659,7 +689,7 @@ pub const TutorialApp = struct {
             }});
             cmd_proxy.bindVertexBuffers(0, &.{self.vertex_buffer.handle}, &.{0});
             cmd_proxy.bindVertexBuffers(1, &.{self.instance_buffer.handle}, &.{0});
-            cmd_proxy.bindIndexBuffer(self.index_buffer.handle, 0, .uint16);
+            cmd_proxy.bindIndexBuffer(self.index_buffer.handle, 0, .uint32);
             cmd_proxy.bindDescriptorSets2(&vk.BindDescriptorSetsInfo{
                 .stage_flags = .{ .vertex = true },
                 .layout = self.gc.pipeline_layout,
@@ -668,7 +698,7 @@ pub const TutorialApp = struct {
                 .p_descriptor_sets = &.{self.gc.descriptor_sets[index]},
             });
 
-            cmd_proxy.drawIndexed(indices.len, self.instance_count, 0, 0, 0);
+            cmd_proxy.drawIndexed(self.index_count, self.instance_count, 0, 0, 0);
         }
 
         self.gc.transitionImageLayout(
@@ -742,3 +772,44 @@ fn glfwErrorLog(err: glfw.Error, comptime include_desc: bool, comptime format: [
         );
     }
 }
+
+const HashVertexContex = struct {
+    const Context = @This();
+    const VertexInt = struct {
+        pos: int3,
+        color: int3,
+        tex_coord: int2,
+
+        const int2 = struct { u32, u32 };
+        const int3 = struct { u32, u32, u32 };
+    };
+
+    pub fn hash(_: Context, key: Vertex) u32 {
+        var hasher = std.hash.Wyhash.init(0);
+
+        const int_key = VertexInt{
+            .pos = .{
+                @bitCast(key.pos.@"0"),
+                @bitCast(key.pos.@"1"),
+                @bitCast(key.pos.@"2"),
+            },
+            .color = .{
+                @bitCast(key.color.@"0"),
+                @bitCast(key.color.@"1"),
+                @bitCast(key.color.@"2"),
+            },
+            .tex_coord = .{
+                @bitCast(key.tex_coord.@"0"),
+                @bitCast(key.tex_coord.@"1"),
+            },
+        };
+
+        std.hash.autoHash(&hasher, int_key);
+
+        return @truncate(hasher.final());
+    }
+
+    pub fn eql(_: Context, a: Vertex, b: Vertex, _: usize) bool {
+        return std.meta.eql(a, b);
+    }
+};
