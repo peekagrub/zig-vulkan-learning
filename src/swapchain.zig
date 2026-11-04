@@ -472,13 +472,25 @@ pub fn findSurfacePresentMode(
     );
     std.log.debug("Available present modes: {any}", .{present_modes});
 
+    var current_score: u8 = 0;
+    var best_mode: vk.PresentModeKHR = .fifo_khr;
+
     for (present_modes) |mode| {
-        if (mode == .mailbox_khr) {
-            return .mailbox_khr;
+        const score: u8 = switch (mode) {
+            .immediate_khr => 5,
+            .mailbox_khr => 10,
+            .fifo_khr => 2,
+            .fifo_relaxed_khr => 3,
+            else => 1,
+        };
+
+        if (score > current_score) {
+            current_score = score;
+            best_mode = mode;
         }
-    } else {
-        return .fifo_khr;
     }
+
+    return best_mode;
 }
 
 fn getSurfaceExtent(capabilities: vk.SurfaceCapabilitiesKHR, window_extent: vk.Extent2D) vk.Extent2D {
