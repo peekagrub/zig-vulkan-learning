@@ -11,7 +11,7 @@ pub fn build(b: *std.Build) void {
     const stb_image_header: Translator = .init(translate_c, .{
         .c_source_file = b.dependency("stb", .{}).path("stb_image.h"),
         .target = target,
-        .optimize = optimize,
+        .optimize = .debug,
     });
 
     const c_dep_impl = b.addLibrary(.{
@@ -20,6 +20,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
         }),
+        .linkage = .static,
         .name = "c_deps_impl",
     });
 
@@ -57,6 +58,7 @@ pub fn build(b: *std.Build) void {
     const glfw = b.dependency("glfw", .{
         .target = target,
         .optimize = optimize,
+        .shared = false,
     });
     exe.root_module.linkLibrary(glfw.artifact("glfw"));
 
