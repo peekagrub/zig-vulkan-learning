@@ -80,11 +80,88 @@ pub const GraphicsContext = struct {
         self.gpa.destroy(self.heap);
     }
 
-    pub fn allocDescriptorSets(self: *Self, comptime count: u32) !void {
+    pub fn allocDescriptorSets(self: *Self, count: comptime_int) !void {
         try self.createDescriptorPool(count);
         errdefer self.device.destroyDescriptorPool(self.descriptor_pool, null);
 
         try self.createDescriptorSets(count);
+    }
+
+    pub fn updateDescriptorsTuple(self: *const Self, infos: anytype, count: comptime_int) void {
+        validateUpdateDescriptors(infos);
+
+        var writes: [infos.len * count]vk.WriteDescriptorSet = undefined;
+
+        inline for (infos, 0..) |info, j| {
+            const binding, const desc_type, const write_info = extractWriteInfo(&info);
+
+            for (self.descriptor_sets, 0..) |set, idx| {
+                var write = vk.WriteDescriptorSet{
+                    .dst_set = set,
+                    .dst_binding = binding,
+                    .dst_array_element = 0,
+                    .descriptor_count = 1,
+                    .descriptor_type = desc_type,
+                    .p_buffer_info = &.{undefined},
+                    .p_image_info = &.{undefined},
+                    .p_texel_buffer_view = &.{},
+                };
+
+                switch (write_info) {
+                    .buffer => |b| {
+                        write.p_buffer_info = @ptrCast(&b[idx % b.len]);
+                    },
+                    .image => |i| {
+                        write.p_image_info = @ptrCast(&i[idx % i.len]);
+                    },
+                }
+
+                writes[j * count + idx] = write;
+            }
+        }
+
+        self.device.updateDescriptorSets(&writes, null);
+    }
+
+    pub fn updateDescriptors(self: *const Self, infos: []const UpdateDescriptorInfo) void {
+        var writes: [10]vk.WriteDescriptorSet = undefined;
+        var count: usize = 0;
+
+        for (infos) |info| {
+            for (self.descriptor_sets, 0..) |set, idx| {
+                var write = vk.WriteDescriptorSet{
+                    .dst_set = set,
+                    .dst_binding = info.binding,
+                    .dst_array_element = 0,
+                    .descriptor_count = 1,
+                    .descriptor_type = info.type,
+                    .p_buffer_info = &.{undefined},
+                    .p_image_info = &.{undefined},
+                    .p_texel_buffer_view = &.{},
+                };
+
+                switch (info.info) {
+                    .buffer => |b| {
+                        write.p_buffer_info = @ptrCast(&b[idx % b.len]);
+                    },
+                    .image => |i| {
+                        write.p_image_info = @ptrCast(&i[idx % i.len]);
+                    },
+                }
+
+                writes[count] = write;
+
+                count += 1;
+                if (count == writes.len) {
+                    count = 0;
+                    self.device.updateDescriptorSets(&writes, null);
+                }
+            }
+        }
+
+        if (count != 0) {
+            self.device.updateDescriptorSets(writes[0..count], null);
+        }
     }
 
     pub fn updateUniformDescriptors(self: *const Self, buffers: []const buffer.Buffer, binding: u32) void {
@@ -1509,6 +1586,17 @@ pub const GraphicsContext = struct {
     }
 };
 
+pub const UpdateDescriptorInfo = struct {
+    const TypeInfo = union(enum) {
+        buffer: []const vk.DescriptorBufferInfo,
+        image: []const vk.DescriptorImageInfo,
+    };
+
+    binding: u32,
+    type: vk.DescriptorType,
+    info: TypeInfo,
+};
+
 pub const BufferInitMultipleInfo = struct {
     vk.DeviceSize,
     vk.BufferUsageFlags,
@@ -1653,7 +1741,7 @@ fn debugMessageCallBack(
     }
 
     if (message_severity.error_ext and !std.mem.eql(u8, std.mem.span(id_name), "Loader Message")) {
-        //@panic("vulkan error");
+        @panic("vulkan error");
     }
 
     return .false;
@@ -1663,20 +1751,213 @@ fn intToString(int: u32, buf: []u8) ![]const u8 {
     return try std.fmt.bufPrint(buf, "{}", .{int});
 }
 
-fn validateTransitionImageLayouts(tuple: anytype) void {
-    const tuple_info = @typeInfo(@TypeOf(tuple));
+fn extractWriteInfo(info: anytype) struct { u32, vk.DescriptorType, UpdateDescriptorInfo.TypeInfo } {
+    const ptr_info = @typeInfo(@TypeOf(info));
+
+    const info_info = @typeInfo(ptr_info.pointer.child);
+
+    if (info_info.@"struct".is_tuple) {
+        const third_info = @typeInfo(@TypeOf(info[2]));
+
+        return .{ info[0], info[1], switch (third_info) {
+            .@"union" => info[2],
+            .array => |array| blk: {
+                if (array.child == vk.DescriptorBufferInfo) {
+                    break :blk .{ .buffer = &info[2] };
+                } else if (array.child == vk.DescriptorImageInfo) {
+                    break :blk .{ .image = &info[2] };
+                } else unreachable;
+            },
+            .pointer => |ptr| blk: {
+                switch (ptr.size) {
+                    .slice => {
+                        if (ptr.child == vk.DescriptorBufferInfo) {
+                            break :blk .{ .buffer = info[2] };
+                        } else if (ptr.child == vk.DescriptorImageInfo) {
+                            break :blk .{ .image = info[2] };
+                        } else unreachable;
+                    },
+                    .one => {
+                        const child_info = @typeInfo(ptr.child);
+
+                        if (child_info.array.child == vk.DescriptorBufferInfo) {
+                            break :blk .{ .buffer = info[2] };
+                        } else if (child_info.array.child == vk.DescriptorImageInfo) {
+                            break :blk .{ .image = info[2] };
+                        } else unreachable;
+                    },
+                    else => unreachable,
+                }
+            },
+            else => unreachable,
+        } };
+    } else {
+        const casted_info = @as(*const UpdateDescriptorInfo, info);
+        return .{
+            casted_info.binding,
+            casted_info.type,
+            casted_info.info,
+        };
+    }
+}
+
+fn validateUpdateDescriptors(infos: anytype) void {
+    const tuple_info = @typeInfo(@TypeOf(infos));
 
     switch (tuple_info) {
         .@"struct" => |info| {
             if (info.is_tuple)
-                validateTransitionImageLayoutsTuple(tuple);
+                validateUpdateDescriptorsTuple(infos);
+        },
+        .array => |arr| {
+            if (arr.child != UpdateDescriptorInfo)
+                @compileError(@typeName(@TypeOf(infos)) ++ " has to be an array of " ++
+                    @typeName(UpdateDescriptorInfo) ++ ", got an array of " ++ @typeName(arr.child));
+        },
+        else => @compileError(@typeName(@TypeOf(infos)) ++
+            " has to be a tuple of tuples or an array of " ++ @typeName(UpdateDescriptorInfo) ++
+            ", got a " ++ @tagName(tuple_info)),
+    }
+}
+
+fn validateUpdateDescriptorsTuple(tuple: anytype) void {
+    const tuple_info = @typeInfo(@TypeOf(tuple));
+
+    if (tuple_info != .@"struct") {
+        @compileError(@typeName(@TypeOf(tuple)) ++ " has to be a tuple of tuples, got a " ++ @tagName(tuple_info));
+    }
+
+    if (!tuple_info.@"struct".is_tuple) {
+        @compileError(@typeName(@TypeOf(tuple)) ++ " has to be a tuple of tuples, got a " ++ @tagName(tuple_info));
+    }
+
+    comptime var buf: [32]u8 = undefined;
+
+    inline for (tuple_info.@"struct".field_types, 0..) |field_type, i| {
+        if (field_type == UpdateDescriptorInfo) continue;
+
+        const field_info = @typeInfo(field_type);
+        if (field_info != .@"struct" and field_info.@"struct".is_tuple) {
+            @compileError("tuple[" ++ try intToString(i, &buf) ++ "]: " ++
+                @typeName(field_type) ++ " has to be a tuple, got a " ++ @tagName(field_info));
+        }
+
+        if (field_info.@"struct".field_types.len != 3) {
+            @compileError("tuple[" ++ try intToString(i, &buf) ++ "]: " ++
+                @typeName(field_type) ++ " has to be a tuple with 3 fields, got a tuple with " ++
+                try intToString(field_info.@"struct".field_types.len, &buf) ++ " fields");
+        }
+
+        inline for (field_info.@"struct".field_types, 0..) |tuple_field_type, j| {
+            switch (j) {
+                0 => {
+                    const tuple_field_info = @typeInfo(tuple_field_type);
+                    switch (tuple_field_info) {
+                        .int => |int| {
+                            if (int.signedness == .signed) {
+                                @compileError("tuple[" ++ try intToString(i, &buf) ++ "]" ++
+                                    "[" ++ try intToString(j, &buf) ++ "]: " ++ @typeName(tuple_field_type) ++
+                                    " has to be an u32 or smaller, got a signed " ++ @tagName(tuple_field_info));
+                            } else if (int.bits > 32) {
+                                @compileError("tuple[" ++ try intToString(i, &buf) ++ "]" ++
+                                    "[" ++ try intToString(j, &buf) ++ "]: " ++
+                                    @typeName(tuple_field_type) ++
+                                    " has to be an u32 or smaller, got a u" ++
+                                    try intToString(tuple_field_info.int.bits, &buf));
+                            }
+                        },
+                        .comptime_int => {},
+                        else => {
+                            @compileError("tuple[" ++ try intToString(i, &buf) ++ "]" ++
+                                "[" ++ try intToString(j, &buf) ++ "]: " ++
+                                @typeName(tuple_field_type) ++
+                                " has to be an u64 or smaller, got a " ++ @tagName(tuple_field_info));
+                        },
+                    }
+                },
+                1 => {
+                    const ExpectedType = vk.DescriptorType;
+                    if (tuple_field_type != ExpectedType) {
+                        @compileError("tuple[" ++ try intToString(i, &buf) ++ "]" ++
+                            "[" ++ try intToString(j, &buf) ++ "]: " ++
+                            @typeName(tuple_field_type) ++
+                            " has to be an " ++ @typeName(ExpectedType));
+                    }
+                },
+                2 => {
+                    const tuple_field_info = @typeInfo(tuple_field_type);
+                    switch (tuple_field_info) {
+                        .array => |array| {
+                            if (array.child != vk.DescriptorBufferInfo and array.child != vk.DescriptorImageInfo) {
+                                @compileError("tuple[" ++ try intToString(i, &buf) ++ "]" ++
+                                    "[" ++ try intToString(j, &buf) ++ "]: " ++
+                                    @typeName(tuple_field_type) ++ " has to be an array or slice of " ++
+                                    @typeName(vk.DescriptorBufferInfo) ++ " or " ++ @typeName(vk.DescriptorImageInfo));
+                            }
+                        },
+                        .pointer => |ptr| {
+                            switch (ptr.size) {
+                                .slice => {
+                                    if (ptr.child != vk.DescriptorBufferInfo and ptr.child != vk.DescriptorImageInfo) {
+                                        @compileError("tuple[" ++ try intToString(i, &buf) ++ "]" ++
+                                            "[" ++ try intToString(j, &buf) ++ "]: " ++
+                                            @typeName(tuple_field_type) ++ " has to be an array or slice of " ++
+                                            @typeName(vk.DescriptorBufferInfo) ++ " or " ++ @typeName(vk.DescriptorImageInfo));
+                                    }
+                                },
+                                .one => {
+                                    const child_info = @typeInfo(ptr.child);
+
+                                    if (child_info != .array) {
+                                        @compileError("tuple[" ++ try intToString(i, &buf) ++ "]" ++
+                                            "[" ++ try intToString(j, &buf) ++ "]: " ++
+                                            @typeName(tuple_field_type) ++ " has to be an array or slice of " ++
+                                            @typeName(vk.DescriptorBufferInfo) ++ " or " ++ @typeName(vk.DescriptorImageInfo));
+                                    }
+
+                                    const array_info = child_info.array;
+
+                                    if (array_info.child != vk.DescriptorBufferInfo and array_info.child != vk.DescriptorImageInfo) {
+                                        @compileError("tuple[" ++ try intToString(i, &buf) ++ "]" ++
+                                            "[" ++ try intToString(j, &buf) ++ "]: " ++
+                                            @typeName(tuple_field_type) ++ " has to be an array or slice of " ++
+                                            @typeName(vk.DescriptorBufferInfo) ++ " or " ++ @typeName(vk.DescriptorImageInfo));
+                                    }
+                                },
+                                else => @compileError("tuple[" ++ try intToString(i, &buf) ++ "]" ++
+                                    "[" ++ try intToString(j, &buf) ++ "]: " ++
+                                    @typeName(tuple_field_type) ++ " has to be an array or slice of " ++
+                                    @typeName(vk.DescriptorBufferInfo) ++ " or " ++ @typeName(vk.DescriptorImageInfo)),
+                            }
+                        },
+                        else => {
+                            @compileError("tuple[" ++ try intToString(i, &buf) ++ "]" ++
+                                "[" ++ try intToString(j, &buf) ++ "]: " ++
+                                @typeName(tuple_field_type) ++ " has to be an array or slice of " ++
+                                @typeName(vk.DescriptorBufferInfo) ++ " or " ++ @typeName(vk.DescriptorImageInfo));
+                        },
+                    }
+                },
+                else => unreachable,
+            }
+        }
+    }
+}
+
+fn validateTransitionImageLayouts(infos: anytype) void {
+    const tuple_info = @typeInfo(@TypeOf(infos));
+
+    switch (tuple_info) {
+        .@"struct" => |info| {
+            if (info.is_tuple)
+                validateTransitionImageLayoutsTuple(infos);
         },
         .array => |arr| {
             if (arr.child != LayoutTransitionInfo)
-                @compileError(@typeName(@TypeOf(tuple)) ++ " has to be an array of " ++
+                @compileError(@typeName(@TypeOf(infos)) ++ " has to be an array of " ++
                     @typeName(LayoutTransitionInfo) ++ ", got an array of " ++ @typeName(arr.child));
         },
-        else => @compileError(@typeName(@TypeOf(tuple)) ++
+        else => @compileError(@typeName(@TypeOf(infos)) ++
             " has to be a tuple of tuples or an array of " ++ @typeName(LayoutTransitionInfo) ++
             ", got a " ++ @tagName(tuple_info)),
     }
