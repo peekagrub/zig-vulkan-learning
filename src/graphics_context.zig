@@ -526,6 +526,86 @@ pub const GraphicsContext = struct {
         return image;
     }
 
+    pub fn generateMipmaps(
+        self: *const Self,
+        command_buffer: vk.CommandBufferProxy,
+        image: vk.Image,
+        format: vk.Format,
+        img_width: i32,
+        img_height: i32,
+        mimpap_levels: u32,
+    ) !void {
+        const format_properties = self.instance.getPhysicalDeviceFormatProperties(self.physical_device, format);
+
+        const optimal_tiling_flags: vk.Flags = @bitCast(format_properties.optimal_tiling_features);
+        const sample_linear_flag: vk.Flags = @bitCast(vk.FormatFeatureFlags{ .sampled_image_filter_linear = true });
+
+        if (optimal_tiling_flags & sample_linear_flag == 0) {
+            return error.LinearSamplingNotSupported;
+        }
+
+        var mip_width = img_width;
+        var mip_height = img_height;
+
+        for (1..mimpap_levels) |i| {
+            log.debug("generating mipmap level {}", .{i});
+            self.transitionImageLayout(command_buffer, .{
+                image,
+                .transfer_dst_optimal,
+                .transfer_src_optimal,
+                .{ .blit = true },
+                .{ .transfer_write = true },
+                .{ .blit = true },
+                .{ .transfer_read = true },
+                .{ .color = true },
+                1,
+                @intCast(i - 1),
+            });
+
+            command_buffer.blitImage2(&vk.BlitImageInfo2{
+                .src_image = image,
+                .src_image_layout = .transfer_src_optimal,
+                .dst_image = image,
+                .dst_image_layout = .transfer_dst_optimal,
+                .region_count = 1,
+                .p_regions = &.{vk.ImageBlit2{
+                    .src_subresource = .{
+                        .aspect_mask = .{ .color = true },
+                        .mip_level = @intCast(i - 1),
+                        .base_array_layer = 0,
+                        .layer_count = 1,
+                    },
+                    .src_offsets = [2]vk.Offset3D{
+                        vk.Offset3D{ .x = 0, .y = 0, .z = 0 },
+                        vk.Offset3D{ .x = mip_width, .y = mip_height, .z = 1 },
+                    },
+                    .dst_subresource = .{
+                        .aspect_mask = .{ .color = true },
+                        .mip_level = @intCast(i),
+                        .base_array_layer = 0,
+                        .layer_count = 1,
+                    },
+                    .dst_offsets = [2]vk.Offset3D{
+                        vk.Offset3D{ .x = 0, .y = 0, .z = 0 },
+                        vk.Offset3D{
+                            .x = if (1 < mip_width) @divFloor(mip_width, 2) else 1,
+                            .y = if (1 < mip_height) @divFloor(mip_height, 2) else 1,
+                            .z = 1,
+                        },
+                    },
+                }},
+                .filter = .linear,
+            });
+
+            if (1 < mip_width) {
+                mip_width = @divFloor(mip_width, 2);
+            }
+            if (1 < mip_height) {
+                mip_height = @divFloor(mip_height, 2);
+            }
+        }
+    }
+
     fn initVulkan(self: *Self, window: *glfw.Window) !void {
         const allocator = self.gpa;
 

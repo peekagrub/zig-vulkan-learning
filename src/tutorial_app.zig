@@ -135,7 +135,10 @@ pub const TutorialApp = struct {
         var gc = try GraphicsContext.init(window, gpa, heap.allocator(), io);
         errdefer gc.deinit();
 
-        const texture, const texture_view, const sampler, const tex_cmd_buf, const tex_fence = try createTextureResources(&gc);
+        const texture, const texture_view, const sampler, const tex_cmd_buf, const tex_fence = try createTextureResources(
+            &gc,
+            own_heap.allocator(),
+        );
 
         const instances = try createInstanceData(own_heap.allocator(), io);
         const vertices, const indices = try loadModelData(own_heap.allocator(), io);
@@ -436,7 +439,7 @@ pub const TutorialApp = struct {
         };
     }
 
-    fn createTextureResources(gc: *GraphicsContext) !struct {
+    fn createTextureResources(gc: *GraphicsContext, allocator: Allocator) !struct {
         img.Image,
         vk.ImageView,
         vk.Sampler,
@@ -467,6 +470,8 @@ pub const TutorialApp = struct {
 
         const image_size: vk.DeviceSize = img_width * img_height * stbi.STBI_rgb_alpha;
 
+        const mimpap_levels = @as(u32, @intFromFloat(@floor(@log2(@as(f32, @floatFromInt(@max(tex_width, tex_height))))))) + 1;
+
         const copy_cmd_buf = try gc.obtainTransportCommand();
 
         try copy_cmd_buf.beginCommandBuffer(&vk.CommandBufferBeginInfo{ .flags = .{
@@ -476,7 +481,7 @@ pub const TutorialApp = struct {
         const image = try gc.stagingImageInit(
             pixels.?[0..image_size],
             .{ .width = img_width, .height = img_height, .depth = 1 },
-            1,
+            mimpap_levels,
             .r8g8b8a8_srgb,
             .optimal,
             .{ .transfer_dst = true, .transfer_src = true, .sampled = true },
@@ -486,15 +491,48 @@ pub const TutorialApp = struct {
         gc.transitionImageLayout(copy_cmd_buf, .{
             image.handle,
             .transfer_dst_optimal,
-            .shader_read_only_optimal,
+            .transfer_dst_optimal,
             .{ .copy = true },
+            .{ .transfer_write = true },
+            .{ .blit = true },
+            .{ .transfer_write = true },
+            .{ .color = true },
+            mimpap_levels,
+            0,
+        });
+
+        try gc.generateMipmaps(
+            copy_cmd_buf,
+            image.handle,
+            .r8g8b8a8_srgb,
+            @intCast(img_width),
+            @intCast(img_height),
+            mimpap_levels,
+        );
+
+        gc.transitionImageLayouts(copy_cmd_buf, &.{ .{
+            image.handle,
+            .transfer_src_optimal,
+            .shader_read_only_optimal,
+            .{ .blit = true },
+            .{ .transfer_read = true },
+            .{ .fragment_shader = true },
+            .{ .shader_sampled_read = true },
+            .{ .color = true },
+            mimpap_levels - 1,
+            0,
+        }, .{
+            image.handle,
+            .transfer_dst_optimal,
+            .shader_read_only_optimal,
+            .{ .blit = true },
             .{ .transfer_write = true },
             .{ .fragment_shader = true },
             .{ .shader_sampled_read = true },
             .{ .color = true },
             1,
-            0,
-        });
+            mimpap_levels - 1,
+        } }, allocator);
         errdefer image.deinit(gc.device);
 
         try copy_cmd_buf.endCommandBuffer();
@@ -513,7 +551,7 @@ pub const TutorialApp = struct {
             .subresource_range = .{
                 .aspect_mask = .{ .color = true },
                 .base_mip_level = 0,
-                .level_count = 1,
+                .level_count = mimpap_levels,
                 .base_array_layer = 0,
                 .layer_count = 1,
             },
@@ -535,7 +573,7 @@ pub const TutorialApp = struct {
             .compare_enable = .false,
             .compare_op = .never,
             .min_lod = 0,
-            .max_lod = 0,
+            .max_lod = vk.LOD_CLAMP_NONE,
             .border_color = .int_opaque_black,
             .unnormalized_coordinates = .false,
         }, null);
