@@ -11,9 +11,6 @@ const swapchain = @import("swapchain.zig");
 
 const debug = builtin.mode == .debug;
 
-const required_device_extensions = [_][:0]const u8{vk.device_extensions.khr_swapchain.name};
-var is_renderdoc = false;
-
 const log = std.log.scoped(.graphics_context);
 
 const Io = std.Io;
@@ -35,7 +32,7 @@ pub const GraphicsContext = struct {
 
     physical_device: vk.PhysicalDevice = undefined,
     has_anisotropy: bool = false,
-    has_sample_rate_shading: bool = false,
+    has_fifo_latest_ready: bool = false,
 
     device: vk.DeviceProxy = undefined,
 
@@ -543,9 +540,9 @@ pub const GraphicsContext = struct {
         try self.createSurface(window);
         errdefer self.instance.destroySurfaceKHR(self.surface, null);
 
-        try self.pickPhysicalDevice();
+        var device_extensions = try self.pickPhysicalDevice();
 
-        try self.createLogicalDevice();
+        try self.createLogicalDevice(&device_extensions);
         errdefer {
             self.device.destroyDevice(null);
             allocator.destroy(self.device.wrapper);
@@ -594,13 +591,13 @@ pub const GraphicsContext = struct {
             .api_version = @backingInt(version),
         };
 
-        const extensions = try self.getRequiredInstanceExtensions(self.heap.allocator());
+        const extensions, const wanted = try self.getRequiredInstanceExtensions(self.heap.allocator());
         const layers = self.getRecommendedLayers(self.heap.allocator()) catch &.{};
 
         const InstanceCreateChain = struct { vk.InstanceCreateInfo, ?vk.DebugUtilsMessengerCreateInfoEXT };
         var create_info = InstanceCreateChain{
             .{
-                .flags = .{ .enumerate_portability_khr = !is_renderdoc },
+                .flags = .{ .enumerate_portability_khr = wanted.portability },
                 .p_application_info = &app_info,
                 .enabled_layer_count = @intCast(layers.len),
                 .pp_enabled_layer_names = layers.ptr,
@@ -646,39 +643,31 @@ pub const GraphicsContext = struct {
         }
     }
 
-    fn getRequiredInstanceExtensions(self: *const Self, allocator: Allocator) ![][*:0]const u8 {
-        var extensions: std.ArrayList([*:0]const u8) = .empty;
+    const WantedExtensions = struct {
+        portability: bool = false,
+    };
 
-        try extensions.append(allocator, vk.instance_extensions.khr_portability_enumeration.name);
-        try extensions.append(allocator, vk.instance_extensions.khr_get_surface_capabilities_2.name);
-        try extensions.append(allocator, vk.instance_extensions.khr_surface_maintenance_1.name);
+    fn getRequiredInstanceExtensions(self: *const Self, allocator: Allocator) !struct { [][*:0]const u8, WantedExtensions } {
+        var required_extensions: std.ArrayList([*:0]const u8) = .empty;
+        errdefer required_extensions.deinit(allocator);
+
+        var wanted_extensions: std.ArrayList([*:0]const u8) = .empty;
+        errdefer wanted_extensions.deinit(allocator);
+
+        try wanted_extensions.append(allocator, vk.instance_extensions.khr_portability_enumeration.name);
+        try required_extensions.append(allocator, vk.instance_extensions.khr_get_surface_capabilities_2.name);
+        try required_extensions.append(allocator, vk.instance_extensions.khr_surface_maintenance_1.name);
 
         if (debug) {
-            try extensions.append(allocator, vk.instance_extensions.ext_debug_utils.name);
+            try wanted_extensions.append(allocator, vk.instance_extensions.ext_debug_utils.name);
         }
 
         const glfw_extensions = try glfw.getRequiredInstanceExtensions();
-        try extensions.appendSlice(allocator, glfw_extensions);
+        try required_extensions.appendSlice(allocator, glfw_extensions);
 
         const extension_properties = try self.vkb.enumerateInstanceExtensionPropertiesAlloc(null, allocator);
 
-        if (debug) {
-            log.debug("Supported instance extensions:", .{});
-            for (extension_properties) |ext| {
-                const version: vk.Version = @fromBackingInt(ext.spec_version);
-                log.debug(
-                    "Instance extension: '{s}', version: {d}.{d}.{d}",
-                    .{ std.mem.sliceTo(&ext.extension_name, 0), version.major, version.minor, version.patch },
-                );
-            }
-
-            log.debug("Required instance extensions:", .{});
-            for (extensions.items) |ext| {
-                log.debug("Instance extension: '{s}'", .{ext});
-            }
-        }
-
-        for (extensions.items) |ext| {
+        for (required_extensions.items) |ext| {
             const ext_span = std.mem.span(ext);
             for (extension_properties) |ext_prop| {
                 const ext_prop_name = std.mem.sliceTo(&ext_prop.extension_name, 0);
@@ -686,29 +675,40 @@ pub const GraphicsContext = struct {
                 if (std.mem.eql(u8, ext_span, ext_prop_name)) {
                     break;
                 }
-            } else if (std.mem.eql(u8, ext_span, vk.instance_extensions.khr_portability_enumeration.name)) {
-                log.warn("Extension {s} is not supported", .{ext_span});
-                is_renderdoc = true;
             } else {
                 log.err("Extension {s} is not supported", .{ext_span});
                 return error.ExtensionNotSupported;
             }
         }
 
-        if (is_renderdoc) {
-            _ = extensions.swapRemove(0);
+        var wanted: WantedExtensions = .{};
+
+        for (wanted_extensions.items) |ext| {
+            const ext_span = std.mem.span(ext);
+            for (extension_properties) |ext_prop| {
+                const ext_prop_name = std.mem.sliceTo(&ext_prop.extension_name, 0);
+
+                if (std.mem.eql(u8, ext_span, ext_prop_name)) {
+                    if (std.mem.eql(u8, ext_span, vk.instance_extensions.khr_portability_enumeration.name)) {
+                        wanted.portability = true;
+                    }
+                    try required_extensions.append(allocator, ext);
+                    break;
+                }
+            } else {
+                log.info("Extension {s} is not supported", .{ext_span});
+            }
         }
 
-        return extensions.items;
+        return .{ required_extensions.items, wanted };
     }
 
     fn createSurface(self: *Self, window: *glfw.Window) !void {
         try glfw.createWindowSurface(self.instance.handle, window, null, &self.surface);
     }
 
-    fn pickPhysicalDevice(self: *Self) !void {
+    fn pickPhysicalDevice(self: *Self) !std.ArrayList([*:0]const u8) {
         const allocator = self.heap.allocator();
-        defer _ = self.heap.reset(.retain_capacity);
 
         const physical_devices = try self.instance.enumeratePhysicalDevicesAlloc(allocator);
 
@@ -720,31 +720,35 @@ pub const GraphicsContext = struct {
         var best_canidate: ?DeviceCanidate = null;
 
         for (physical_devices) |pdev| {
-            if (try self.isDeviceSuitable(pdev)) |canidate| {
-                if (best_canidate) |bc| {
-                    if (canidate.score() > bc.score()) {
-                        best_canidate = canidate;
-                    }
-                } else if (best_canidate == null) {
+            const canidate = self.isDeviceSuitable(pdev, self.gpa) catch continue;
+            if (best_canidate) |*bc| {
+                if (canidate.score() > bc.score()) {
+                    bc.extensions.deinit(self.gpa);
                     best_canidate = canidate;
                 }
+            } else {
+                best_canidate = canidate;
             }
         }
 
         if (best_canidate) |canidate| {
             self.physical_device = canidate.pdev;
             self.has_anisotropy = canidate.has_anisotropy;
-            self.has_sample_rate_shading = canidate.has_sample_rate_shading;
+            self.has_fifo_latest_ready = canidate.has_fifo_latest_ready;
             self.queue_allocation = canidate.queues;
 
             log.debug("Device found with {}", .{canidate});
+
+            return canidate.extensions;
         } else {
             log.err("No suitable device found", .{});
             return error.NoSuitableDevice;
         }
     }
 
-    fn createLogicalDevice(self: *Self) !void {
+    fn createLogicalDevice(self: *Self, device_extensions: *std.ArrayList([*:0]const u8)) !void {
+        defer device_extensions.deinit(self.gpa);
+
         const queues_create_info = try self.queue_allocation.getCreateInfo(self.heap.allocator());
         defer _ = self.heap.reset(.retain_capacity);
 
@@ -752,6 +756,7 @@ pub const GraphicsContext = struct {
             vk.DeviceCreateInfo,
             vk.PhysicalDeviceFeatures2,
             vk.PhysicalDeviceVulkan13Features,
+            vk.PhysicalDevicePresentModeFifoLatestReadyFeaturesKHR,
             vk.PhysicalDeviceExtendedDynamicStateFeaturesEXT,
         };
 
@@ -759,18 +764,20 @@ pub const GraphicsContext = struct {
             .{
                 .queue_create_info_count = @intCast(queues_create_info.len),
                 .p_queue_create_infos = queues_create_info.ptr,
-                .enabled_extension_count = required_device_extensions.len,
-                .pp_enabled_extension_names = @ptrCast(&required_device_extensions),
+                .enabled_extension_count = @intCast(device_extensions.items.len),
+                .pp_enabled_extension_names = device_extensions.items.ptr,
             },
             .{
                 .features = .{
-                    .sample_rate_shading = if (self.has_sample_rate_shading) .true else .false,
-                    .sampler_anisotropy = if (self.has_anisotropy) .true else .false,
+                    .sampler_anisotropy = .fromBool(self.has_anisotropy),
                 },
             },
             .{
                 .synchronization_2 = .true,
                 .dynamic_rendering = .true,
+            },
+            .{
+                .present_mode_fifo_latest_ready = .fromBool(self.has_fifo_latest_ready),
             },
             .{
                 .extended_dynamic_state = .true,
@@ -1084,7 +1091,7 @@ pub const GraphicsContext = struct {
                 );
             }
 
-            log.debug("Required instance layers:", .{});
+            log.debug("Wanted instance layers:", .{});
             for (layers.items) |layer| {
                 log.debug("Instance layer: '{s}'", .{layer});
             }
@@ -1103,7 +1110,7 @@ pub const GraphicsContext = struct {
                     break;
                 }
             } else {
-                log.warn("Layer {s} is not supported", .{layer_span});
+                log.debug("Layer {s} is not supported", .{layer_span});
             }
         }
 
@@ -1114,7 +1121,8 @@ pub const GraphicsContext = struct {
         pdev: vk.PhysicalDevice,
         type: vk.PhysicalDeviceType,
         has_anisotropy: bool,
-        has_sample_rate_shading: bool,
+        has_fifo_latest_ready: bool,
+        extensions: std.ArrayList([*:0]const u8),
         queues: QueueAllocation,
 
         pub fn score(self: *const DeviceCanidate) u32 {
@@ -1122,7 +1130,7 @@ pub const GraphicsContext = struct {
 
             if (self.type == .discrete_gpu) running_score += 100;
             if (self.has_anisotropy) running_score += 75;
-            if (self.has_sample_rate_shading) running_score += 50;
+            if (self.has_fifo_latest_ready) running_score += 60;
 
             running_score += self.queues.score();
 
@@ -1217,32 +1225,35 @@ pub const GraphicsContext = struct {
         }
     };
 
-    fn isDeviceSuitable(self: *const Self, physical_device: vk.PhysicalDevice) !?DeviceCanidate {
+    fn isDeviceSuitable(self: *const Self, physical_device: vk.PhysicalDevice, allocator: Allocator) !DeviceCanidate {
         var properties2: vk.PhysicalDeviceProperties2 = .{ .properties = undefined };
         self.instance.getPhysicalDeviceProperties2(physical_device, &properties2);
         const properties = properties2.properties;
 
-        log.debug("Trying device: {s}", .{properties.device_name});
+        log.debug("Trying device: {s}", .{std.mem.sliceTo(&properties.device_name, 0)});
 
         const supports_vulkan_1_3 = properties.api_version >= @backingInt(vk.API_VERSION_1_3);
         if (!supports_vulkan_1_3) {
             log.debug("Does not support Vulkan 1.3", .{});
-            return null;
+            return error.UnsupportedVulkanVersion;
         }
 
-        if (!(try self.checkDeviceExtensions(physical_device))) {
+        var supported_extensions = self.checkDeviceExtensions(physical_device, allocator) catch |err| {
             log.debug("Does not support required extensions", .{});
-            return null;
-        }
+            return err;
+        };
+        errdefer supported_extensions.deinit(allocator);
 
         const PhysicalDeviceFeatureChain = struct {
             vk.PhysicalDeviceFeatures2,
             vk.PhysicalDeviceVulkan13Features,
+            vk.PhysicalDevicePresentModeFifoLatestReadyFeaturesKHR,
             vk.PhysicalDeviceExtendedDynamicStateFeaturesEXT,
         };
 
         var feature_chain = PhysicalDeviceFeatureChain{
             .{ .features = undefined },
+            .{},
             .{},
             .{},
         };
@@ -1252,6 +1263,7 @@ pub const GraphicsContext = struct {
         // zig fmt: off
         const base, 
         const vulkan_13, 
+        const present_mode,
         const dynamic_state =
             feature_chain;
         // zig fmt: on
@@ -1262,7 +1274,7 @@ pub const GraphicsContext = struct {
             dynamic_state.extended_dynamic_state == .true;
         if (!supports_required_features) {
             log.debug("Does not support required features", .{});
-            return null;
+            return error.DeviceFeaturesNotSupported;
         }
 
         if (try self.findQueueFamilies(physical_device)) |queues| {
@@ -1271,40 +1283,66 @@ pub const GraphicsContext = struct {
                 .pdev = physical_device,
                 .type = properties.device_type,
                 .has_anisotropy = base.features.sampler_anisotropy == .true,
-                .has_sample_rate_shading = base.features.sample_rate_shading == .true,
+                .has_fifo_latest_ready = present_mode.present_mode_fifo_latest_ready == .true,
+                .extensions = supported_extensions,
                 .queues = queues,
             };
         } else {
             log.debug("Does not have the right queue families", .{});
-            return null;
+            return error.QueuesNotSupported;
         }
     }
 
-    fn checkDeviceExtensions(self: *const Self, physical_device: vk.PhysicalDevice) !bool {
-        const allocator = self.heap.allocator();
-        defer _ = self.heap.reset(.retain_capacity);
+    fn checkDeviceExtensions(
+        self: *const Self,
+        physical_device: vk.PhysicalDevice,
+        allocator: Allocator,
+    ) !std.ArrayList([*:0]const u8) {
+        var required_extensions: std.ArrayList([*:0]const u8) = .empty;
+        errdefer required_extensions.deinit(allocator);
 
-        const extensions = required_device_extensions;
+        var wanted_extensions: std.ArrayList([*:0]const u8) = .empty;
+        defer wanted_extensions.deinit(allocator);
+
+        try required_extensions.append(allocator, vk.device_extensions.khr_swapchain.name);
+        try wanted_extensions.append(allocator, vk.device_extensions.khr_present_mode_fifo_latest_ready.name);
 
         const extension_properties = try self.instance.enumerateDeviceExtensionPropertiesAlloc(
             physical_device,
             null,
             allocator,
         );
+        defer allocator.free(extension_properties);
 
-        for (extensions) |ext| {
+        for (required_extensions.items) |ext| {
+            const ext_span = std.mem.span(ext);
             for (extension_properties) |ext_prop| {
                 const ext_prop_name = std.mem.sliceTo(&ext_prop.extension_name, 0);
 
-                if (std.mem.eql(u8, ext, ext_prop_name)) {
+                if (std.mem.eql(u8, ext_span, ext_prop_name)) {
                     break;
                 }
             } else {
-                return false;
+                log.err("Extension {s} is not supported", .{ext_span});
+                return error.ExtensionNotSupported;
             }
         }
 
-        return true;
+        for (wanted_extensions.items) |ext| {
+            const ext_span = std.mem.span(ext);
+            for (extension_properties) |ext_prop| {
+                const ext_prop_name = std.mem.sliceTo(&ext_prop.extension_name, 0);
+
+                if (std.mem.eql(u8, ext_span, ext_prop_name)) {
+                    try required_extensions.append(allocator, ext);
+                    break;
+                }
+            } else {
+                log.debug("Extension {s} is not supported", .{ext_span});
+            }
+        }
+
+        return required_extensions;
     }
 
     fn findQueueFamilies(self: *const Self, physical_device: vk.PhysicalDevice) !?QueueAllocation {

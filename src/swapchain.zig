@@ -79,6 +79,7 @@ pub const Swapchain = struct {
         _ = heap.reset(.retain_capacity);
 
         self.surface_present_mode = try findSurfacePresentMode(
+            gc.has_fifo_latest_ready,
             gc.instance,
             gc.physical_device,
             gc.surface,
@@ -460,6 +461,7 @@ pub fn findSurfaceFormat(
 }
 
 pub fn findSurfacePresentMode(
+    has_fifo_latest_ready: bool,
     instance: vk.InstanceProxy,
     physical_device: vk.PhysicalDevice,
     surface: vk.SurfaceKHR,
@@ -481,6 +483,7 @@ pub fn findSurfacePresentMode(
             .mailbox_khr => 10,
             .fifo_khr => 2,
             .fifo_relaxed_khr => 3,
+            .fifo_latest_ready_khr => if (has_fifo_latest_ready) 7 else 0,
             else => 1,
         };
 
