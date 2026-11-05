@@ -699,51 +699,72 @@ pub const TutorialApp = struct {
             .flags = .{ .one_time_submit = true },
         });
 
-        self.gc.transitionImageLayouts(cmd_proxy, .{ LayoutTransitionInfo{
-            image.handle,
-            .undefined,
-            .color_attachment_optimal,
-            .{ .color_attachment_output = true },
-            .{},
-            .{ .color_attachment_output = true },
-            .{ .color_attachment_write = true },
-            .{ .color = true },
-            1,
-            0,
-        }, LayoutTransitionInfo{
-            self.sc.color_image.handle,
-            .undefined,
-            .color_attachment_optimal,
-            .{ .color_attachment_output = true },
-            .{ .color_attachment_write = true },
-            .{ .color_attachment_output = true },
-            .{ .color_attachment_write = true },
-            .{ .color = true },
-            1,
-            0,
-        }, LayoutTransitionInfo{
-            self.sc.depth_image.handle,
-            .undefined,
-            .depth_attachment_optimal,
-            .{ .early_fragment_tests = true, .late_fragment_tests = true },
-            .{ .depth_stencil_attachment_write = true },
-            .{ .early_fragment_tests = true, .late_fragment_tests = true },
-            .{ .depth_stencil_attachment_write = true },
-            .{ .depth = true },
-            1,
-            0,
-        } });
-
-        const color_attachment = vk.RenderingAttachmentInfo{
-            .image_view = self.sc.color_image_view,
-            .image_layout = .color_attachment_optimal,
-            .resolve_mode = .{ .average = true },
-            .resolve_image_view = image.image_view,
-            .resolve_image_layout = .color_attachment_optimal,
-            .load_op = .clear,
-            .store_op = .dont_care,
-            .clear_value = .{ .color = .{ .float_32 = .{ 0, 0, 0, 0 } } },
+        var transition_infos: [3]LayoutTransitionInfo = [_]LayoutTransitionInfo{
+            LayoutTransitionInfo{
+                image.handle,
+                .undefined,
+                .color_attachment_optimal,
+                .{ .color_attachment_output = true },
+                .{},
+                .{ .color_attachment_output = true },
+                .{ .color_attachment_write = true },
+                .{ .color = true },
+                1,
+                0,
+            },
+            LayoutTransitionInfo{
+                self.sc.depth_image.handle,
+                .undefined,
+                .depth_attachment_optimal,
+                .{ .early_fragment_tests = true, .late_fragment_tests = true },
+                .{ .depth_stencil_attachment_write = true },
+                .{ .early_fragment_tests = true, .late_fragment_tests = true },
+                .{ .depth_stencil_attachment_write = true },
+                .{ .depth = true },
+                1,
+                0,
+            },
+            LayoutTransitionInfo{
+                .null,
+                .undefined,
+                .color_attachment_optimal,
+                .{ .color_attachment_output = true },
+                .{ .color_attachment_write = true },
+                .{ .color_attachment_output = true },
+                .{ .color_attachment_write = true },
+                .{ .color = true },
+                1,
+                0,
+            },
         };
+
+        const color_attachment = if (self.sc.color_image_view == .null)
+            vk.RenderingAttachmentInfo{
+                .image_view = image.image_view,
+                .image_layout = .color_attachment_optimal,
+                .resolve_mode = .{},
+                .resolve_image_view = .null,
+                .resolve_image_layout = .color_attachment_optimal,
+                .load_op = .clear,
+                .store_op = .store,
+                .clear_value = .{ .color = .{ .float_32 = .{ 0, 0, 0, 0 } } },
+            }
+        else blk: {
+            transition_infos[2][0] = self.sc.color_image.handle;
+
+            break :blk vk.RenderingAttachmentInfo{
+                .image_view = self.sc.color_image_view,
+                .image_layout = .color_attachment_optimal,
+                .resolve_mode = .{ .average = true },
+                .resolve_image_view = image.image_view,
+                .resolve_image_layout = .color_attachment_optimal,
+                .load_op = .clear,
+                .store_op = .dont_care,
+                .clear_value = .{ .color = .{ .float_32 = .{ 0, 0, 0, 0 } } },
+            };
+        };
+
+        self.gc.transitionImageLayouts(cmd_proxy, transition_infos);
 
         const depth_attachment = vk.RenderingAttachmentInfo{
             .image_view = self.sc.depth_image_view,

@@ -214,29 +214,34 @@ pub const GraphicsContext = struct {
 
         var barriers: [infos.len]vk.ImageMemoryBarrier2 = undefined;
 
-        inline for (infos, &barriers) |info, *barrier| {
-            barrier.* = vk.ImageMemoryBarrier2{
-                .src_stage_mask = info[3],
-                .src_access_mask = info[4],
-                .dst_stage_mask = info[5],
-                .dst_access_mask = info[6],
-                .old_layout = info[1],
-                .new_layout = info[2],
-                .src_queue_family_index = vk.QUEUE_FAMILY_IGNORED,
-                .dst_queue_family_index = vk.QUEUE_FAMILY_IGNORED,
-                .image = info[0],
-                .subresource_range = .{
-                    .aspect_mask = info[7],
-                    .base_mip_level = info[9],
-                    .level_count = info[8],
-                    .base_array_layer = 0,
-                    .layer_count = 1,
-                },
-            };
+        var idx: u32 = 0;
+
+        inline for (infos) |info| {
+            if (info[0] != .null) {
+                barriers[idx] = vk.ImageMemoryBarrier2{
+                    .src_stage_mask = info[3],
+                    .src_access_mask = info[4],
+                    .dst_stage_mask = info[5],
+                    .dst_access_mask = info[6],
+                    .old_layout = info[1],
+                    .new_layout = info[2],
+                    .src_queue_family_index = vk.QUEUE_FAMILY_IGNORED,
+                    .dst_queue_family_index = vk.QUEUE_FAMILY_IGNORED,
+                    .image = info[0],
+                    .subresource_range = .{
+                        .aspect_mask = info[7],
+                        .base_mip_level = info[9],
+                        .level_count = info[8],
+                        .base_array_layer = 0,
+                        .layer_count = 1,
+                    },
+                };
+                idx += 1;
+            }
         }
 
         command_buffer.pipelineBarrier2(&vk.DependencyInfo{
-            .image_memory_barrier_count = @intCast(barriers.len),
+            .image_memory_barrier_count = idx,
             .p_image_memory_barriers = &barriers,
         });
     }
@@ -1017,9 +1022,9 @@ pub const GraphicsContext = struct {
         };
 
         const multisampling_state = vk.PipelineMultisampleStateCreateInfo{
-            .rasterization_samples = .{ .@"2" = true },
+            .rasterization_samples = findSampleCount(self.instance, self.physical_device),
             .sample_shading_enable = .false,
-            .min_sample_shading = 0.2,
+            .min_sample_shading = 0,
             .p_sample_mask = null,
             .alpha_to_coverage_enable = .false,
             .alpha_to_one_enable = .false,
@@ -1200,7 +1205,7 @@ pub const GraphicsContext = struct {
         extensions: std.ArrayList([*:0]const u8),
         queues: QueueAllocation,
 
-        pub fn score(self: *const DeviceCanidate) u32 {
+        fn score(self: *const DeviceCanidate) u32 {
             var running_score: u32 = 0;
 
             if (self.type == .discrete_gpu) running_score += 100;
@@ -1529,6 +1534,19 @@ pub const LayoutTransitionInfo = struct {
     u32,
     u32,
 };
+
+pub fn findSampleCount(
+    instance: vk.InstanceProxy,
+    physical_device: vk.PhysicalDevice,
+) vk.SampleCountFlags {
+    const properties = instance.getPhysicalDeviceProperties(physical_device);
+    const counts: vk.SampleCountFlags = @fromBackingInt(@backingInt(properties.limits.framebuffer_color_sample_counts) &
+        @backingInt(properties.limits.framebuffer_depth_sample_counts));
+
+    if (counts.@"4") return .{ .@"4" = true };
+    if (counts.@"2") return .{ .@"2" = true };
+    return .{ .@"1" = true };
+}
 
 pub fn findDepthFormat(instance: vk.InstanceProxy, physical_device: vk.PhysicalDevice) !vk.Format {
     return findSupportedFormat(instance, physical_device, &.{

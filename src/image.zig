@@ -86,7 +86,7 @@ pub const Image = struct {
 
         self.create_info.extent = image_extent;
 
-        self.handle = try device.createImage(self.create_info, null);
+        self.handle = try device.createImage(&self.create_info, null);
         errdefer device.destroyImage(self.handle, null);
 
         const memory_requirements = device.getImageMemoryRequirements(self.handle);
@@ -231,8 +231,6 @@ pub fn ImageBatch(count: comptime_int) type {
                     .p_create_info = &image.create_info,
                     .plane_aspect = .{},
                 }, &memory_reqs);
-
-                log.debug("Requirements: {any}", .{memory_reqs.memory_requirements});
 
                 const alignment = memory_reqs.memory_requirements.alignment;
                 if (memory_requirments.size % alignment != 0) {

@@ -40,7 +40,7 @@ pub const Swapchain = struct {
 
     depth_format: vk.Format = .undefined,
 
-    helper_images: img.ImageBatch(2) = undefined,
+    helper_images: ?img.ImageBatch(2) = null,
     depth_image: Image = .{},
     depth_image_view: vk.ImageView = .null,
     color_image: Image = .{},
@@ -101,9 +101,13 @@ pub const Swapchain = struct {
 
         try self.createHelperImages();
         errdefer {
-            self.device.destroyImageView(self.color_image_view, null);
             self.device.destroyImageView(self.depth_image_view, null);
-            self.helper_images.deinit();
+            if (self.helper_images) |helper_images| {
+                self.device.destroyImageView(self.color_image_view, null);
+                helper_images.deinit();
+            } else {
+                self.depth_image.deinit(self.device);
+            }
         }
 
         log.debug("Swapchain has {d} images", .{self.swap_images.len});
@@ -160,9 +164,13 @@ pub const Swapchain = struct {
         }
         self.gpa.free(self.present_complete_semaphores);
 
-        self.device.destroyImageView(self.color_image_view, null);
         self.device.destroyImageView(self.depth_image_view, null);
-        self.helper_images.deinit();
+        if (self.helper_images) |helper_images| {
+            self.device.destroyImageView(self.color_image_view, null);
+            helper_images.deinit();
+        } else {
+            self.depth_image.deinit(self.device);
+        }
 
         self.deinitSwapImages();
         self.heap.deinit();
@@ -273,14 +281,45 @@ pub const Swapchain = struct {
     }
 
     fn reuseHelperImages(self: *Self) !void {
-        try self.helper_images.recreate(.{
-            .width = self.swapchain_extent.width,
-            .height = self.swapchain_extent.height,
-            .depth = 1,
-        });
-        errdefer self.helper_images.deinit();
+        if (self.helper_images) |*helper_images| {
+            try helper_images.recreate(.{
+                .width = self.swapchain_extent.width,
+                .height = self.swapchain_extent.height,
+                .depth = 1,
+            });
+            errdefer helper_images.deinit();
 
-        self.depth_image = self.helper_images.images[0];
+            self.depth_image = helper_images.images[0];
+            self.color_image = helper_images.images[1];
+
+            self.device.destroyImageView(self.color_image_view, null);
+            self.color_image_view = try self.device.createImageView(&vk.ImageViewCreateInfo{
+                .image = self.color_image.handle,
+                .view_type = .@"2d",
+                .format = self.surface_format.format,
+                .components = .{
+                    .r = .identity,
+                    .g = .identity,
+                    .b = .identity,
+                    .a = .identity,
+                },
+                .subresource_range = .{
+                    .aspect_mask = .{ .color = true },
+                    .base_mip_level = 0,
+                    .level_count = 1,
+                    .base_array_layer = 0,
+                    .layer_count = 1,
+                },
+            }, null);
+        } else {
+            try self.depth_image.recreate(
+                .{ .width = self.swapchain_extent.width, .height = self.swapchain_extent.height, .depth = 1 },
+                .{ .device_local = true },
+                self.instance,
+                self.physical_device,
+                self.device,
+            );
+        }
 
         self.device.destroyImageView(self.depth_image_view, null);
         self.depth_image_view = try self.device.createImageView(&vk.ImageViewCreateInfo{
@@ -301,64 +340,93 @@ pub const Swapchain = struct {
                 .layer_count = 1,
             },
         }, null);
-
-        self.color_image = self.helper_images.images[1];
-
-        self.device.destroyImageView(self.color_image_view, null);
-        self.color_image_view = try self.device.createImageView(&vk.ImageViewCreateInfo{
-            .image = self.color_image.handle,
-            .view_type = .@"2d",
-            .format = self.surface_format.format,
-            .components = .{
-                .r = .identity,
-                .g = .identity,
-                .b = .identity,
-                .a = .identity,
-            },
-            .subresource_range = .{
-                .aspect_mask = .{ .color = true },
-                .base_mip_level = 0,
-                .level_count = 1,
-                .base_array_layer = 0,
-                .layer_count = 1,
-            },
-        }, null);
     }
 
     fn createHelperImages(self: *Self) !void {
         self.depth_format = try graphics_context.findDepthFormat(self.instance, self.physical_device);
 
-        const batch = [_]img.ImageAllocationInfo{
-            img.ImageAllocationInfo.init(
+        const samples = graphics_context.findSampleCount(self.instance, self.physical_device);
+
+        if (samples.@"1") {
+            self.depth_image = try img.Image.init(
                 .{
                     .width = self.swapchain_extent.width,
                     .height = self.swapchain_extent.height,
                     .depth = 1,
                 },
                 1,
-                .{ .@"2" = true },
+                .{ .@"1" = true },
                 self.depth_format,
                 .optimal,
                 .{ .depth_stencil_attachment = true },
-            ),
-            img.ImageAllocationInfo.init(
-                .{
-                    .width = self.swapchain_extent.width,
-                    .height = self.swapchain_extent.height,
-                    .depth = 1,
+                .{ .device_local = true },
+                self.instance,
+                self.physical_device,
+                self.device,
+            );
+        } else {
+            const batch = [_]img.ImageAllocationInfo{
+                img.ImageAllocationInfo.init(
+                    .{
+                        .width = self.swapchain_extent.width,
+                        .height = self.swapchain_extent.height,
+                        .depth = 1,
+                    },
+                    1,
+                    samples,
+                    self.depth_format,
+                    .optimal,
+                    .{ .depth_stencil_attachment = true },
+                ),
+                img.ImageAllocationInfo.init(
+                    .{
+                        .width = self.swapchain_extent.width,
+                        .height = self.swapchain_extent.height,
+                        .depth = 1,
+                    },
+                    1,
+                    samples,
+                    self.surface_format.format,
+                    .optimal,
+                    .{ .color_attachment = true, .transient_attachment = true },
+                ),
+            };
+
+            const helper_images = try img.ImageBatch(batch.len).init(&batch, .{ .device_local = true }, self.instance, self.physical_device, self.device);
+            errdefer helper_images.deinit();
+
+            self.helper_images = helper_images;
+            self.depth_image = helper_images.images[0];
+            self.color_image = helper_images.images[1];
+
+            self.color_image_view = try self.device.createImageView(&vk.ImageViewCreateInfo{
+                .image = self.color_image.handle,
+                .view_type = .@"2d",
+                .format = self.surface_format.format,
+                .components = .{
+                    .r = .identity,
+                    .g = .identity,
+                    .b = .identity,
+                    .a = .identity,
                 },
-                1,
-                .{ .@"2" = true },
-                self.surface_format.format,
-                .optimal,
-                .{ .color_attachment = true, .transient_attachment = true },
-            ),
-        };
+                .subresource_range = .{
+                    .aspect_mask = .{ .color = true },
+                    .base_mip_level = 0,
+                    .level_count = 1,
+                    .base_array_layer = 0,
+                    .layer_count = 1,
+                },
+            }, null);
+        }
+        errdefer {
+            if (self.helper_images) |helper_images| {
+                helper_images.deinit();
+                self.device.destroyImageView(self.color_image_view, null);
+            } else {
+                self.depth_image.deinit(self.device);
+            }
+        }
 
-        self.helper_images = try img.ImageBatch(batch.len).init(&batch, .{ .device_local = true }, self.instance, self.physical_device, self.device);
-        errdefer self.helper_images.deinit();
-
-        self.depth_image = self.helper_images.images[0];
         self.depth_image_view = try self.device.createImageView(&vk.ImageViewCreateInfo{
             .image = self.depth_image.handle,
             .view_type = .@"2d",
@@ -377,26 +445,7 @@ pub const Swapchain = struct {
                 .layer_count = 1,
             },
         }, null);
-
-        self.color_image = self.helper_images.images[1];
-        self.color_image_view = try self.device.createImageView(&vk.ImageViewCreateInfo{
-            .image = self.color_image.handle,
-            .view_type = .@"2d",
-            .format = self.surface_format.format,
-            .components = .{
-                .r = .identity,
-                .g = .identity,
-                .b = .identity,
-                .a = .identity,
-            },
-            .subresource_range = .{
-                .aspect_mask = .{ .color = true },
-                .base_mip_level = 0,
-                .level_count = 1,
-                .base_array_layer = 0,
-                .layer_count = 1,
-            },
-        }, null);
+        errdefer self.device.destroyImageView(self.depth_image_view, null);
     }
 };
 
