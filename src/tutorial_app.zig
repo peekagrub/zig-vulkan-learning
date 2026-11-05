@@ -193,8 +193,7 @@ pub const TutorialApp = struct {
 
         const draw_fences = try allocDrawFences(&gc.device, gpa);
 
-        try gc.releaseTransportCommand(tex_cmd_buf, tex_fence);
-        try gc.releaseTransportCommand(buf_cmd_buf, buf_fence);
+        try gc.releaseTransportCommands(&.{ tex_cmd_buf, buf_cmd_buf }, &.{ tex_fence, buf_fence });
 
         return Self{
             .io = io,
@@ -429,7 +428,7 @@ pub const TutorialApp = struct {
         const data: [*]u8 = @ptrCast(@alignCast(try gc.device.mapMemory2(&vk.MemoryMapInfo{
             .memory = uniform_memory,
             .offset = 0,
-            .size = (@sizeOf(ub.ProjectionMatrices) + @sizeOf(ub.Time)) * max_frames_in_flight,
+            .size = running_offset,
         })));
 
         for (address_offsets[0..max_frames_in_flight]) |offset| {

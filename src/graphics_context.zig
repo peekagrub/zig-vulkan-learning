@@ -264,12 +264,6 @@ pub const GraphicsContext = struct {
         return vk.CommandBufferProxy.init(command_buffer, self.device.wrapper);
     }
 
-    pub fn releaseTransportCommand(self: *const Self, command_buffer: vk.CommandBuffer, fence: vk.Fence) !void {
-        _ = try self.device.waitForFences(&.{fence}, .true, std.math.maxInt(u64));
-        self.device.destroyFence(fence, null);
-        self.device.freeCommandBuffers(self.transfer_command_pool, &.{command_buffer});
-    }
-
     pub fn submitTransportCommand(self: *const Self, command_buffer: vk.CommandBuffer) !vk.Fence {
         const submit_fence = try self.device.createFence(&vk.FenceCreateInfo{}, null);
 
@@ -279,6 +273,22 @@ pub const GraphicsContext = struct {
         }}, submit_fence);
 
         return submit_fence;
+    }
+
+    pub fn releaseTransportCommand(self: *const Self, command_buffer: vk.CommandBuffer, fence: vk.Fence) !void {
+        _ = try self.device.waitForFences(&.{fence}, .true, std.math.maxInt(u64));
+        self.device.destroyFence(fence, null);
+        self.device.freeCommandBuffers(self.transfer_command_pool, &.{command_buffer});
+    }
+
+    pub fn releaseTransportCommands(self: *const Self, command_buffers: []const vk.CommandBuffer, fences: []const vk.Fence) !void {
+        std.debug.assert(command_buffers.len == fences.len);
+
+        _ = try self.device.waitForFences(fences, .true, std.math.maxInt(u64));
+        for (fences) |fence| {
+            self.device.destroyFence(fence, null);
+        }
+        self.device.freeCommandBuffers(self.transfer_command_pool, command_buffers);
     }
 
     pub fn transitionImageLayouts(
@@ -367,13 +377,11 @@ pub const GraphicsContext = struct {
 
         var sizes: [infos.len]vk.DeviceSize = @splat(0);
 
-        var total_size: vk.DeviceSize = 0;
         var total_usage = vk.BufferUsageFlags{ .transfer_dst = true };
 
         inline for (infos, &sizes) |field, *size| {
             total_usage = total_usage.merge(field[1]);
             size.* = field[0];
-            total_size += size.*;
         }
 
         const buffer_family = try self.queue_allocation.getBufferFamily();
@@ -387,6 +395,11 @@ pub const GraphicsContext = struct {
             self.physical_device,
             self.device,
         );
+
+        var total_size: vk.DeviceSize = 0;
+        inline for (sizes) |size| {
+            total_size += size;
+        }
 
         var buffers: [infos.len]buffer.Buffer = @splat(.{});
         errdefer {
