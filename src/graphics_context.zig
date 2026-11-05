@@ -40,7 +40,6 @@ pub const GraphicsContext = struct {
 
     present_queue: vk.QueueProxy = undefined,
     graphics_queue: vk.QueueProxy = undefined,
-    transfer_queue: vk.QueueProxy = undefined,
 
     descriptor_set_layout: vk.DescriptorSetLayout = .null,
     descriptor_pool: vk.DescriptorPool = .null,
@@ -274,7 +273,7 @@ pub const GraphicsContext = struct {
     pub fn submitTransportCommand(self: *const Self, command_buffer: vk.CommandBuffer) !vk.Fence {
         const submit_fence = try self.device.createFence(&vk.FenceCreateInfo{}, null);
 
-        try self.transfer_queue.submit(&.{vk.SubmitInfo{
+        try self.graphics_queue.submit(&.{vk.SubmitInfo{
             .command_buffer_count = 1,
             .p_command_buffers = &.{command_buffer},
         }}, submit_fence);
@@ -366,9 +365,6 @@ pub const GraphicsContext = struct {
     } {
         validateBufferInitTuple(infos);
 
-        const allocator = self.heap.allocator();
-        defer _ = self.heap.reset(.retain_capacity);
-
         var sizes: [infos.len]vk.DeviceSize = @splat(0);
 
         var total_size: vk.DeviceSize = 0;
@@ -380,13 +376,13 @@ pub const GraphicsContext = struct {
             total_size += size.*;
         }
 
-        const buffer_familes = try self.queue_allocation.getBufferFamiles(allocator);
+        const buffer_family = try self.queue_allocation.getBufferFamily();
 
         const memory = try buffer.Buffer.allocateMemory(
             &sizes,
             total_usage,
             properties,
-            buffer_familes,
+            &.{buffer_family},
             self.instance,
             self.physical_device,
             self.device,
@@ -409,7 +405,7 @@ pub const GraphicsContext = struct {
                 field[1].merge(.{ .transfer_dst = true }),
                 memory,
                 offset,
-                buffer_familes,
+                &.{buffer_family},
                 self.device,
             );
             offset += size;
@@ -426,9 +422,6 @@ pub const GraphicsContext = struct {
     ) !struct { [infos.len]buffer.Buffer, vk.DeviceMemory } {
         validateStagingBufferCopyTuple(infos);
 
-        const allocator = self.heap.allocator();
-        defer _ = self.heap.reset(.retain_capacity);
-
         var sizes: [infos.len]vk.DeviceSize = @splat(0);
 
         var total_usage = vk.BufferUsageFlags{ .transfer_dst = true };
@@ -438,13 +431,13 @@ pub const GraphicsContext = struct {
             size.* = @sizeOf(field[0]) * field[1].len;
         }
 
-        const buffer_familes = try self.queue_allocation.getBufferFamiles(allocator);
+        const buffer_family = try self.queue_allocation.getBufferFamily();
 
         const memory = try buffer.Buffer.allocateMemory(
             &sizes,
             total_usage,
             properties,
-            buffer_familes,
+            &.{buffer_family},
             self.instance,
             self.physical_device,
             self.device,
@@ -461,7 +454,7 @@ pub const GraphicsContext = struct {
                 total_size + buf_block_size - (total_size % buf_block_size),
                 .{ .transfer_src = true },
                 .{ .host_visible = true, .host_coherent = true },
-                &.{self.queue_allocation.transfer_queue.family},
+                &.{self.queue_allocation.graphics_queue.family},
                 self.instance,
                 self.physical_device,
                 self.device,
@@ -497,7 +490,7 @@ pub const GraphicsContext = struct {
                 field[2].merge(.{ .transfer_dst = true }),
                 memory,
                 offset,
-                buffer_familes,
+                &.{buffer_family},
                 self.device,
             );
 
@@ -534,7 +527,7 @@ pub const GraphicsContext = struct {
                 pixels.len + buf_block_size - (pixels.len % buf_block_size),
                 .{ .transfer_src = true },
                 .{ .host_visible = true, .host_coherent = true },
-                &.{self.queue_allocation.transfer_queue.family},
+                &.{self.queue_allocation.graphics_queue.family},
                 self.instance,
                 self.physical_device,
                 self.device,
@@ -877,11 +870,13 @@ pub const GraphicsContext = struct {
         var best_canidate: ?DeviceCanidate = null;
 
         for (physical_devices) |pdev| {
-            const canidate = self.isDeviceSuitable(pdev, self.gpa) catch continue;
+            var canidate = self.isDeviceSuitable(pdev, self.gpa) catch continue;
             if (best_canidate) |*bc| {
                 if (canidate.score() > bc.score()) {
                     bc.extensions.deinit(self.gpa);
                     best_canidate = canidate;
+                } else {
+                    canidate.extensions.deinit(self.gpa);
                 }
             } else {
                 best_canidate = canidate;
@@ -962,12 +957,6 @@ pub const GraphicsContext = struct {
             self.queue_allocation.graphics_queue.index,
         );
         self.graphics_queue = .init(graphics_queue, self.device.wrapper);
-
-        const transfer_queue = self.device.getDeviceQueue(
-            self.queue_allocation.transfer_queue.family,
-            self.queue_allocation.transfer_queue.index,
-        );
-        self.transfer_queue = .init(transfer_queue, self.device.wrapper);
     }
 
     fn createDescriptorSetLayout(self: *Self) !void {
@@ -1224,7 +1213,7 @@ pub const GraphicsContext = struct {
 
         self.transfer_command_pool = try self.device.createCommandPool(&vk.CommandPoolCreateInfo{
             .flags = .{ .transient = true, .reset_command_buffer = true },
-            .queue_family_index = self.queue_allocation.transfer_queue.family,
+            .queue_family_index = self.queue_allocation.graphics_queue.family,
         }, null);
         errdefer self.device.destroyCommandPool(self.transfer_command_pool, null);
     }
@@ -1303,7 +1292,6 @@ pub const GraphicsContext = struct {
 
         present_queue: Queue,
         graphics_queue: Queue,
-        transfer_queue: Queue,
 
         fn score(self: *const QueueAllocation) u32 {
             _ = self; // autofix
@@ -1315,27 +1303,14 @@ pub const GraphicsContext = struct {
             try queues_creation_info.ensureTotalCapacity(allocator, 3);
 
             {
-                const priorities = try allocator.alloc(f32, self.transfer_queue.index + 1);
-                priorities[self.transfer_queue.index] = 0;
-
-                queues_creation_info.putAssumeCapacity(self.transfer_queue.family, vk.DeviceQueueCreateInfo{
-                    .queue_family_index = self.transfer_queue.family,
-                    .queue_count = self.transfer_queue.index + 1,
-                    .p_queue_priorities = priorities.ptr,
-                });
-            }
-            const graphics_put = queues_creation_info.getOrPutAssumeCapacity(self.graphics_queue.family);
-            if (graphics_put.found_existing) {
-                @constCast(graphics_put.value_ptr.p_queue_priorities)[self.graphics_queue.index] = 1;
-            } else {
                 const priorities = try allocator.alloc(f32, self.graphics_queue.index + 1);
-                priorities[self.graphics_queue.index] = 1;
+                priorities[self.graphics_queue.index] = 0;
 
-                graphics_put.value_ptr.* = vk.DeviceQueueCreateInfo{
+                queues_creation_info.putAssumeCapacity(self.graphics_queue.family, vk.DeviceQueueCreateInfo{
                     .queue_family_index = self.graphics_queue.family,
                     .queue_count = self.graphics_queue.index + 1,
                     .p_queue_priorities = priorities.ptr,
-                };
+                });
             }
 
             const present_put = queues_creation_info.getOrPutAssumeCapacity(self.present_queue.family);
@@ -1368,17 +1343,8 @@ pub const GraphicsContext = struct {
             return queue_families;
         }
 
-        pub fn getBufferFamiles(self: *const QueueAllocation, allocator: Allocator) ![]u32 {
-            const len: u2 = if (self.graphics_queue.family == self.transfer_queue.family) 1 else 2;
-
-            const queue_families = try allocator.alloc(u32, len);
-
-            queue_families[0] = self.graphics_queue.family;
-            // if len = 1 then 1 % 1 = 0, if len = 2 then 1 % 2 = 1
-            // so in both cases it sets the correct index to the graphics_queue family
-            queue_families[1 % len] = self.transfer_queue.family;
-
-            return queue_families;
+        pub fn getBufferFamily(self: *const QueueAllocation) !u32 {
+            return self.graphics_queue.family;
         }
     };
 
@@ -1510,7 +1476,6 @@ pub const GraphicsContext = struct {
 
         var present_queue: ?QueueAllocation.Queue = null;
         var graphics_queue: ?QueueAllocation.Queue = null;
-        var transfer_queue: ?QueueAllocation.Queue = null;
 
         for (queue_families, 0..) |family, i| {
             const family_index: u32 = @intCast(i);
@@ -1537,22 +1502,12 @@ pub const GraphicsContext = struct {
                 };
                 family_usage_count += 1;
             }
-
-            if (transfer_queue == null and family.queue_flags.graphics and
-                family.queue_flags.transfer and family.queue_count > family_usage_count)
-            {
-                transfer_queue = .{
-                    .family = family_index,
-                    .index = family_usage_count,
-                };
-            }
         }
 
-        if (present_queue != null and graphics_queue != null and transfer_queue != null) {
+        if (present_queue != null and graphics_queue != null) {
             return QueueAllocation{
                 .present_queue = present_queue.?,
                 .graphics_queue = graphics_queue.?,
-                .transfer_queue = transfer_queue.?,
             };
         }
 
