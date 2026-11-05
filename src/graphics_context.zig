@@ -1648,6 +1648,25 @@ fn intToString(int: u32, buf: []u8) ![]const u8 {
 fn validateTransitionImageLayouts(tuple: anytype) void {
     const tuple_info = @typeInfo(@TypeOf(tuple));
 
+    switch (tuple_info) {
+        .@"struct" => |info| {
+            if (info.is_tuple)
+                validateTransitionImageLayoutsTuple(tuple);
+        },
+        .array => |arr| {
+            if (arr.child != LayoutTransitionInfo)
+                @compileError(@typeName(@TypeOf(tuple)) ++ " has to be an array of " ++
+                    @typeName(LayoutTransitionInfo) ++ ", got an array of " ++ @typeName(arr.child));
+        },
+        else => @compileError(@typeName(@TypeOf(tuple)) ++
+            " has to be a tuple of tuples or an array of " ++ @typeName(LayoutTransitionInfo) ++
+            ", got a " ++ @tagName(tuple_info)),
+    }
+}
+
+fn validateTransitionImageLayoutsTuple(tuple: anytype) void {
+    const tuple_info = @typeInfo(@TypeOf(tuple));
+
     if (tuple_info != .@"struct") {
         @compileError(@typeName(@TypeOf(tuple)) ++ " has to be a tuple of tuples, got a " ++ @tagName(tuple_info));
     }
