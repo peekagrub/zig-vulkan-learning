@@ -206,20 +206,15 @@ pub const GraphicsContext = struct {
     }
 
     pub fn transitionImageLayouts(
-        self: *const Self,
+        _: *const Self,
         command_buffer: vk.CommandBufferProxy,
-        infos: []const LayoutTransitionInfo,
-        allocator: Allocator,
+        infos: anytype,
     ) void {
-        const barriers = allocator.alloc(vk.ImageMemoryBarrier2, infos.len) catch {
-            for (infos) |info| {
-                self.transitionImageLayout(command_buffer, info);
-            }
-            return;
-        };
-        defer allocator.free(barriers);
+        validateTransitionImageLayouts(infos);
 
-        for (infos, barriers) |info, *barrier| {
+        var barriers: [infos.len]vk.ImageMemoryBarrier2 = undefined;
+
+        inline for (infos, &barriers) |info, *barrier| {
             barrier.* = vk.ImageMemoryBarrier2{
                 .src_stage_mask = info[3],
                 .src_access_mask = info[4],
@@ -242,7 +237,7 @@ pub const GraphicsContext = struct {
 
         command_buffer.pipelineBarrier2(&vk.DependencyInfo{
             .image_memory_barrier_count = @intCast(barriers.len),
-            .p_image_memory_barriers = barriers.ptr,
+            .p_image_memory_barriers = &barriers,
         });
     }
 
@@ -280,24 +275,24 @@ pub const GraphicsContext = struct {
 
     pub fn bufferInitMultiple(
         self: *Self,
-        tuple: anytype,
+        infos: anytype,
         properties: vk.MemoryPropertyFlags,
     ) !struct {
-        [tuple.len]vk.DeviceSize,
-        [tuple.len]buffer.Buffer,
+        [infos.len]vk.DeviceSize,
+        [infos.len]buffer.Buffer,
         vk.DeviceMemory,
     } {
-        validateBufferInitTuple(tuple);
+        validateBufferInitTuple(infos);
 
         const allocator = self.heap.allocator();
         defer _ = self.heap.reset(.retain_capacity);
 
-        var sizes: [tuple.len]vk.DeviceSize = @splat(0);
+        var sizes: [infos.len]vk.DeviceSize = @splat(0);
 
         var total_size: vk.DeviceSize = 0;
         var total_usage = vk.BufferUsageFlags{ .transfer_dst = true };
 
-        inline for (tuple, &sizes) |field, *size| {
+        inline for (infos, &sizes) |field, *size| {
             total_usage = total_usage.merge(field[1]);
             size.* = field[0];
             total_size += size.*;
@@ -315,7 +310,7 @@ pub const GraphicsContext = struct {
             self.device,
         );
 
-        var buffers: [tuple.len]buffer.Buffer = @splat(.{});
+        var buffers: [infos.len]buffer.Buffer = @splat(.{});
         errdefer {
             for (buffers) |dest_buffer| {
                 if (dest_buffer.handle != .null) {
@@ -326,7 +321,7 @@ pub const GraphicsContext = struct {
 
         var offset: vk.DeviceSize = 0;
 
-        inline for (tuple, sizes, &buffers) |field, size, *buf| {
+        inline for (infos, sizes, &buffers) |field, size, *buf| {
             buf.* = try buffer.Buffer.initAllocated(
                 field[0],
                 field[1].merge(.{ .transfer_dst = true }),
@@ -343,20 +338,20 @@ pub const GraphicsContext = struct {
 
     pub fn stagingBufferInitCopyMultiple(
         self: *Self,
-        tuple: anytype,
+        infos: anytype,
         properties: vk.MemoryPropertyFlags,
         cmd_buf: vk.CommandBufferProxy,
-    ) !struct { [tuple.len]buffer.Buffer, vk.DeviceMemory } {
-        validateStagingBufferCopyTuple(tuple);
+    ) !struct { [infos.len]buffer.Buffer, vk.DeviceMemory } {
+        validateStagingBufferCopyTuple(infos);
 
         const allocator = self.heap.allocator();
         defer _ = self.heap.reset(.retain_capacity);
 
-        var sizes: [tuple.len]vk.DeviceSize = @splat(0);
+        var sizes: [infos.len]vk.DeviceSize = @splat(0);
 
         var total_usage = vk.BufferUsageFlags{ .transfer_dst = true };
 
-        inline for (tuple, &sizes) |field, *size| {
+        inline for (infos, &sizes) |field, *size| {
             total_usage = total_usage.merge(field[2]);
             size.* = @sizeOf(field[0]) * field[1].len;
         }
@@ -397,7 +392,7 @@ pub const GraphicsContext = struct {
             return error.InsuffiecientMemory;
         }
 
-        var dest_buffers: [tuple.len]buffer.Buffer = @splat(.{});
+        var dest_buffers: [infos.len]buffer.Buffer = @splat(.{});
         errdefer {
             for (dest_buffers) |dest_buffer| {
                 if (dest_buffer.handle != .null) {
@@ -408,7 +403,7 @@ pub const GraphicsContext = struct {
 
         var offset: vk.DeviceSize = 0;
 
-        inline for (tuple, sizes, &dest_buffers) |field, size, *dest_buffer| {
+        inline for (infos, sizes, &dest_buffers) |field, size, *dest_buffer| {
             {
                 try staging_buffer.map(offset, size, self.device);
                 defer staging_buffer.unmap(self.device);
@@ -1509,6 +1504,19 @@ pub const GraphicsContext = struct {
     }
 };
 
+pub const BufferInitMultipleInfo = struct {
+    vk.DeviceSize,
+    vk.BufferUsageFlags,
+};
+
+pub fn StagingBufferCopyMultipleInfo(SliceElements: type) type {
+    return struct {
+        comptime type = SliceElements,
+        []SliceElements,
+        vk.BufferUsageFlags,
+    };
+}
+
 pub const LayoutTransitionInfo = struct {
     vk.Image,
     vk.ImageLayout,
@@ -1637,16 +1645,128 @@ fn intToString(int: u32, buf: []u8) ![]const u8 {
     return try std.fmt.bufPrint(buf, "{}", .{int});
 }
 
-fn validateBufferInitTuple(tuple: anytype) void {
+fn validateTransitionImageLayouts(tuple: anytype) void {
     const tuple_info = @typeInfo(@TypeOf(tuple));
 
-    if (tuple_info != .@"struct" and tuple_info.@"struct".is_tuple) {
+    if (tuple_info != .@"struct") {
         @compileError(@typeName(@TypeOf(tuple)) ++ " has to be a tuple of tuples, got a " ++ @tagName(tuple_info));
     }
 
-    var buf: [32]u8 = undefined;
+    if (!tuple_info.@"struct".is_tuple) {
+        @compileError(@typeName(@TypeOf(tuple)) ++ " has to be a tuple of tuples, got a " ++ @tagName(tuple_info));
+    }
+
+    comptime var buf: [32]u8 = undefined;
 
     inline for (tuple_info.@"struct".field_types, 0..) |field_type, i| {
+        if (field_type == LayoutTransitionInfo) continue;
+
+        const field_info = @typeInfo(field_type);
+        if (field_info != .@"struct" and field_info.@"struct".is_tuple) {
+            @compileError("tuple[" ++ try intToString(i, &buf) ++ "]: " ++
+                @typeName(field_type) ++ " has to be a tuple, got a " ++ @tagName(field_info));
+        }
+
+        if (field_info.@"struct".field_types.len != 10) {
+            @compileError("tuple[" ++ try intToString(i, &buf) ++ "]: " ++
+                @typeName(field_type) ++ " has to be a tuple with 10 fields, got a tuple with " ++
+                try intToString(field_info.@"struct".field_types.len, &buf) ++ " fields");
+        }
+
+        inline for (field_info.@"struct".field_types, 0..) |tuple_field_type, j| {
+            switch (j) {
+                0 => {
+                    const ExpectedType = vk.Image;
+                    if (tuple_field_type != ExpectedType) {
+                        @compileError("tuple[" ++ try intToString(i, &buf) ++ "]" ++
+                            "[" ++ try intToString(j, &buf) ++ "]: " ++
+                            @typeName(tuple_field_type) ++
+                            " has to be an " ++ @typeName(ExpectedType));
+                    }
+                },
+                1, 2 => {
+                    const ExpectedType = vk.ImageLayout;
+                    if (tuple_field_type != ExpectedType) {
+                        @compileError("tuple[" ++ try intToString(i, &buf) ++ "]" ++
+                            "[" ++ try intToString(j, &buf) ++ "]: " ++
+                            @typeName(tuple_field_type) ++
+                            " has to be an " ++ @typeName(ExpectedType));
+                    }
+                },
+                3, 5 => {
+                    const ExpectedType = vk.PipelineStageFlags2;
+                    if (tuple_field_type != ExpectedType) {
+                        @compileError("tuple[" ++ try intToString(i, &buf) ++ "]" ++
+                            "[" ++ try intToString(j, &buf) ++ "]: " ++
+                            @typeName(tuple_field_type) ++
+                            " has to be an " ++ @typeName(ExpectedType));
+                    }
+                },
+                4, 6 => {
+                    const ExpectedType = vk.AccessFlags2;
+                    if (tuple_field_type != ExpectedType) {
+                        @compileError("tuple[" ++ try intToString(i, &buf) ++ "]" ++
+                            "[" ++ try intToString(j, &buf) ++ "]: " ++
+                            @typeName(tuple_field_type) ++
+                            " has to be an " ++ @typeName(ExpectedType));
+                    }
+                },
+                7 => {
+                    const ExpectedType = vk.ImageAspectFlags;
+                    if (tuple_field_type != ExpectedType) {
+                        @compileError("tuple[" ++ try intToString(i, &buf) ++ "]" ++
+                            "[" ++ try intToString(j, &buf) ++ "]: " ++
+                            @typeName(tuple_field_type) ++
+                            " has to be an " ++ @typeName(ExpectedType));
+                    }
+                },
+                8, 9 => {
+                    const tuple_field_info = @typeInfo(tuple_field_type);
+                    switch (tuple_field_info) {
+                        .int => |int| {
+                            if (int.signedness == .signed) {
+                                @compileError("tuple[" ++ try intToString(i, &buf) ++ "]" ++
+                                    "[" ++ try intToString(j, &buf) ++ "]: " ++ @typeName(tuple_field_type) ++
+                                    " has to be an u64 or smaller, got a signed " ++ @tagName(tuple_field_info));
+                            } else if (int.bits > 64) {
+                                @compileError("tuple[" ++ try intToString(i, &buf) ++ "]" ++
+                                    "[" ++ try intToString(j, &buf) ++ "]: " ++
+                                    @typeName(tuple_field_type) ++
+                                    " has to be an u64 or smaller, got a u" ++
+                                    try intToString(tuple_field_info.int.bits, &buf));
+                            }
+                        },
+                        .comptime_int => {},
+                        else => {
+                            @compileError("tuple[" ++ try intToString(i, &buf) ++ "]" ++
+                                "[" ++ try intToString(j, &buf) ++ "]: " ++
+                                @typeName(tuple_field_type) ++
+                                " has to be an u64 or smaller, got a " ++ @tagName(tuple_field_info));
+                        },
+                    }
+                },
+                else => unreachable,
+            }
+        }
+    }
+}
+
+fn validateBufferInitTuple(tuple: anytype) void {
+    const tuple_info = @typeInfo(@TypeOf(tuple));
+
+    if (tuple_info != .@"struct") {
+        @compileError(@typeName(@TypeOf(tuple)) ++ " has to be a tuple of tuples, got a " ++ @tagName(tuple_info));
+    }
+
+    if (!tuple_info.@"struct".is_tuple) {
+        @compileError(@typeName(@TypeOf(tuple)) ++ " has to be a tuple of tuples, got a " ++ @tagName(tuple_info));
+    }
+
+    comptime var buf: [32]u8 = undefined;
+
+    inline for (tuple_info.@"struct".field_types, 0..) |field_type, i| {
+        if (field_type == BufferInitMultipleInfo) continue;
+
         const field_info = @typeInfo(field_type);
         if (field_info != .@"struct" and field_info.@"struct".is_tuple) {
             @compileError("tuple[" ++ try intToString(i, &buf) ++ "]: " ++
@@ -1703,11 +1823,15 @@ fn validateBufferInitTuple(tuple: anytype) void {
 fn validateStagingBufferCopyTuple(tuple: anytype) void {
     const tuple_info = @typeInfo(@TypeOf(tuple));
 
-    if (tuple_info != .@"struct" and tuple_info.@"struct".is_tuple) {
+    if (tuple_info != .@"struct") {
         @compileError(@typeName(@TypeOf(tuple)) ++ " has to be a tuple of tuples, got a " ++ @tagName(tuple_info));
     }
 
-    var buf: [32]u8 = undefined;
+    if (!tuple_info.@"struct".is_tuple) {
+        @compileError(@typeName(@TypeOf(tuple)) ++ " has to be a tuple of tuples, got a " ++ @tagName(tuple_info));
+    }
+
+    comptime var buf: [32]u8 = undefined;
 
     inline for (tuple_info.@"struct".field_types, 0..) |field_type, i| {
         const field_info = @typeInfo(field_type);
@@ -1722,7 +1846,8 @@ fn validateStagingBufferCopyTuple(tuple: anytype) void {
                 try intToString(field_info.@"struct".field_types.len, &buf) ++ " fields");
         }
 
-        const ArrayElemType = tuple[i][0];
+        const SliceElement = tuple[i][0];
+        if (field_type == StagingBufferCopyMultipleInfo(SliceElement)) continue;
 
         inline for (field_info.@"struct".field_types, 0..) |tuple_field_type, j| {
             const tuple_field_info = @typeInfo(tuple_field_type);
@@ -1760,12 +1885,12 @@ fn validateStagingBufferCopyTuple(tuple: anytype) void {
                                         @tagName(tuple_field_info));
                                 },
                             };
-                            if (Child != ArrayElemType) {
+                            if (Child != SliceElement) {
                                 @compileError("tuple[" ++ try intToString(i, &buf) ++ "]" ++
                                     "[" ++ try intToString(j, &buf) ++ "]: " ++
                                     @typeName(tuple_field_type) ++
                                     " has to be an slice of " ++
-                                    @typeName(ArrayElemType) ++
+                                    @typeName(SliceElement) ++
                                     ", got a slice of " ++ @typeName(ptr.child));
                             }
                         },

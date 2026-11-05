@@ -13,6 +13,10 @@ const ub = @import("uniform_buffer.zig");
 const swapchain = @import("swapchain.zig");
 const graphics_context = @import("graphics_context.zig");
 
+const BufferInitMultipleInfo = graphics_context.BufferInitMultipleInfo;
+const StagingBufferCopyMultipleInfo = graphics_context.StagingBufferCopyMultipleInfo;
+const LayoutTransitionInfo = graphics_context.LayoutTransitionInfo;
+
 const Buffer = buffer.Buffer;
 const Swapchain = swapchain.Swapchain;
 const GraphicsContext = graphics_context.GraphicsContext;
@@ -355,7 +359,7 @@ pub const TutorialApp = struct {
         log.debug("creating index buffer of size 0x{x} for {} indices", .{ indices_size, indices.len });
 
         const data_buffers, const data_memory = try gc.stagingBufferInitCopyMultiple(.{
-            .{ Vertex, vertices, vk.BufferUsageFlags{ .vertex_buffer = true } },
+            StagingBufferCopyMultipleInfo(Vertex){ Vertex, vertices, .{ .vertex_buffer = true } },
             .{ Instance, instances, vk.BufferUsageFlags{ .vertex_buffer = true } },
             .{ Index, indices, vk.BufferUsageFlags{ .index_buffer = true } },
         }, .{ .device_local = true }, copy_cmd_buf);
@@ -386,11 +390,11 @@ pub const TutorialApp = struct {
         const address_offsets = try allocator.alloc(vk.DeviceSize, max_frames_in_flight * 2);
         errdefer allocator.free(address_offsets);
 
-        const tuple_fields: [max_frames_in_flight * 2]type = @splat(@Tuple(&.{ vk.DeviceSize, vk.BufferUsageFlags }));
-        const Tuple = @Tuple(&tuple_fields);
+        const tuple_fields: [max_frames_in_flight * 2]type = @splat(BufferInitMultipleInfo);
+        const Infos = @Tuple(&tuple_fields);
 
-        comptime var tuple: Tuple = undefined;
-        inline for (&tuple, 0..) |*field, i| {
+        comptime var infos: Infos = undefined;
+        inline for (&infos, 0..) |*field, i| {
             if (i < max_frames_in_flight) {
                 field.* = .{ @sizeOf(ub.ProjectionMatrices), vk.BufferUsageFlags{ .uniform_buffer = true } };
             } else {
@@ -399,7 +403,7 @@ pub const TutorialApp = struct {
         }
 
         const aligned_sizes, const buffers, const uniform_memory = try gc.bufferInitMultiple(
-            tuple,
+            infos,
             .{ .host_visible = true, .host_coherent = true },
         );
 
@@ -446,6 +450,7 @@ pub const TutorialApp = struct {
         vk.CommandBuffer,
         vk.Fence,
     } {
+        _ = allocator; // autofix
         var tex_width: c_int = undefined;
         var tex_height: c_int = undefined;
         var tex_channels: c_int = undefined;
@@ -510,7 +515,7 @@ pub const TutorialApp = struct {
             mimpap_levels,
         );
 
-        gc.transitionImageLayouts(copy_cmd_buf, &.{ .{
+        gc.transitionImageLayouts(copy_cmd_buf, .{ LayoutTransitionInfo{
             image.handle,
             .transfer_src_optimal,
             .shader_read_only_optimal,
@@ -521,7 +526,7 @@ pub const TutorialApp = struct {
             .{ .color = true },
             mimpap_levels - 1,
             0,
-        }, .{
+        }, LayoutTransitionInfo{
             image.handle,
             .transfer_dst_optimal,
             .shader_read_only_optimal,
@@ -532,7 +537,7 @@ pub const TutorialApp = struct {
             .{ .color = true },
             1,
             mimpap_levels - 1,
-        } }, allocator);
+        } });
         errdefer image.deinit(gc.device);
 
         try copy_cmd_buf.endCommandBuffer();
@@ -694,32 +699,29 @@ pub const TutorialApp = struct {
             .flags = .{ .one_time_submit = true },
         });
 
-        self.gc.transitionImageLayouts(cmd_proxy, &.{
-            .{
-                image.handle,
-                .undefined,
-                .color_attachment_optimal,
-                .{ .color_attachment_output = true },
-                .{},
-                .{ .color_attachment_output = true },
-                .{ .color_attachment_write = true },
-                .{ .color = true },
-                1,
-                0,
-            },
-            .{
-                self.sc.depth_image.handle,
-                .undefined,
-                .depth_attachment_optimal,
-                .{ .early_fragment_tests = true, .late_fragment_tests = true },
-                .{ .depth_stencil_attachment_write = true },
-                .{ .early_fragment_tests = true, .late_fragment_tests = true },
-                .{ .depth_stencil_attachment_write = true },
-                .{ .depth = true },
-                1,
-                0,
-            },
-        }, self.heap.allocator());
+        self.gc.transitionImageLayouts(cmd_proxy, .{ LayoutTransitionInfo{
+            image.handle,
+            .undefined,
+            .color_attachment_optimal,
+            .{ .color_attachment_output = true },
+            .{},
+            .{ .color_attachment_output = true },
+            .{ .color_attachment_write = true },
+            .{ .color = true },
+            1,
+            0,
+        }, LayoutTransitionInfo{
+            self.sc.depth_image.handle,
+            .undefined,
+            .depth_attachment_optimal,
+            .{ .early_fragment_tests = true, .late_fragment_tests = true },
+            .{ .depth_stencil_attachment_write = true },
+            .{ .early_fragment_tests = true, .late_fragment_tests = true },
+            .{ .depth_stencil_attachment_write = true },
+            .{ .depth = true },
+            1,
+            0,
+        } });
 
         const color_attachment = vk.RenderingAttachmentInfo{
             .image_view = image.image_view,
