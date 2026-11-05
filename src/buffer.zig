@@ -144,7 +144,9 @@ pub const Buffer = struct {
         log.debug("Recieved size pre-aligmnet: 0x{x}", .{memory_reqs.memory_requirements.size});
 
         for (sizes[0..(sizes.len - 1)]) |*s| {
-            const bytes_to_aligment = memory_reqs.memory_requirements.alignment - (s.* % memory_reqs.memory_requirements.alignment);
+            const bytes_to_aligment = (memory_reqs.memory_requirements.alignment - (s.* % memory_reqs.memory_requirements.alignment)) % memory_reqs.memory_requirements.alignment;
+
+            log.debug("size: 0x{x}, alignment: 0x{x}, bytes_to_aligment: 0x{x}", .{ s.*, memory_reqs.memory_requirements.alignment, bytes_to_aligment });
 
             s.* += bytes_to_aligment;
             size += bytes_to_aligment;
