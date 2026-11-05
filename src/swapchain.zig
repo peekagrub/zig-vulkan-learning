@@ -192,9 +192,9 @@ pub const Swapchain = struct {
 
         const image_count =
             if (capabilities.surface_capabilities.max_image_count > 0) @min(
-                capabilities.surface_capabilities.min_image_count + 1,
+                @max(3, capabilities.surface_capabilities.min_image_count),
                 capabilities.surface_capabilities.max_image_count,
-            ) else capabilities.surface_capabilities.min_image_count + 1;
+            ) else @max(3, capabilities.surface_capabilities.min_image_count);
 
         self.handle = try self.device.createSwapchainKHR(&vk.SwapchainCreateInfoKHR{
             .surface = self.surface,
