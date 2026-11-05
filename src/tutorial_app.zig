@@ -711,6 +711,17 @@ pub const TutorialApp = struct {
             1,
             0,
         }, LayoutTransitionInfo{
+            self.sc.color_image.handle,
+            .undefined,
+            .color_attachment_optimal,
+            .{ .color_attachment_output = true },
+            .{ .color_attachment_write = true },
+            .{ .color_attachment_output = true },
+            .{ .color_attachment_write = true },
+            .{ .color = true },
+            1,
+            0,
+        }, LayoutTransitionInfo{
             self.sc.depth_image.handle,
             .undefined,
             .depth_attachment_optimal,
@@ -724,13 +735,13 @@ pub const TutorialApp = struct {
         } });
 
         const color_attachment = vk.RenderingAttachmentInfo{
-            .image_view = image.image_view,
+            .image_view = self.sc.color_image_view,
             .image_layout = .color_attachment_optimal,
-            .resolve_mode = .{},
-            .resolve_image_view = .null,
-            .resolve_image_layout = .undefined,
+            .resolve_mode = .{ .average = true },
+            .resolve_image_view = image.image_view,
+            .resolve_image_layout = .color_attachment_optimal,
             .load_op = .clear,
-            .store_op = .store,
+            .store_op = .dont_care,
             .clear_value = .{ .color = .{ .float_32 = .{ 0, 0, 0, 0 } } },
         };
 

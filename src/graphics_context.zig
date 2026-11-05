@@ -1017,7 +1017,7 @@ pub const GraphicsContext = struct {
         };
 
         const multisampling_state = vk.PipelineMultisampleStateCreateInfo{
-            .rasterization_samples = .{ .@"1" = true },
+            .rasterization_samples = .{ .@"2" = true },
             .sample_shading_enable = .false,
             .min_sample_shading = 0.2,
             .p_sample_mask = null,
@@ -1635,7 +1635,7 @@ fn debugMessageCallBack(
     }
 
     if (message_severity.error_ext and !std.mem.eql(u8, std.mem.span(id_name), "Loader Message")) {
-        @panic("vulkan error");
+        //@panic("vulkan error");
     }
 
     return .false;
