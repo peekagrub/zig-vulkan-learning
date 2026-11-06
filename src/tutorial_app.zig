@@ -144,17 +144,6 @@ pub const TutorialApp = struct {
             own_heap.allocator(),
         );
 
-        const instances = try createInstanceData(own_heap.allocator(), io);
-        const vertices, const indices = try loadModelData(own_heap.allocator(), io);
-
-        // zig fmt: off
-        const data_buffers, 
-        const data_memory, 
-        const buf_cmd_buf, 
-        const buf_fence = 
-        // zig fmt: on
-            try createDataBuffers(&gc, vertices, instances, indices);
-
         var sc = try Swapchain.init(
             getFramebufferExtent(window),
             &gc,
@@ -193,7 +182,20 @@ pub const TutorialApp = struct {
 
         const draw_fences = try allocDrawFences(&gc.device, gpa);
 
-        try gc.releaseTransportCommands(&.{ tex_cmd_buf, buf_cmd_buf }, &.{ tex_fence, buf_fence });
+        const instances = try createInstanceData(own_heap.allocator(), io);
+        const vertices, const indices = try loadModelData(own_heap.allocator(), io);
+
+        try gc.releaseTransportCommand(tex_cmd_buf, tex_fence);
+
+        // zig fmt: off
+        const data_buffers, 
+        const data_memory, 
+        const buf_cmd_buf, 
+        const buf_fence = 
+        // zig fmt: on
+            try createDataBuffers(&gc, vertices, instances, indices);
+
+        try gc.releaseTransportCommand(buf_cmd_buf, buf_fence);
 
         return Self{
             .io = io,
@@ -428,7 +430,7 @@ pub const TutorialApp = struct {
         const data: [*]u8 = @ptrCast(@alignCast(try gc.device.mapMemory2(&vk.MemoryMapInfo{
             .memory = uniform_memory,
             .offset = 0,
-            .size = running_offset,
+            .size = vk.WHOLE_SIZE,
         })));
 
         for (address_offsets[0..max_frames_in_flight]) |offset| {
