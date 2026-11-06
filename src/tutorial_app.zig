@@ -165,16 +165,20 @@ pub const TutorialApp = struct {
             buf_info.* = .{ .buffer = buf.handle, .offset = 0, .range = buf.size };
         }
 
+        log.debug("Image info: {any}", .{.{
+            .sampler = sampler,
+            .image_view = texture_view,
+            .image_layout = .shader_read_only_optimal,
+        }});
+
         gc.updateDescriptorsTuple(.{
-            .{ 0, vk.DescriptorType.uniform_buffer, buf_infos },
-            graphics_context.UpdateDescriptorInfo{ .binding = 1, .type = .uniform_buffer, .info = .{
-                .buffer = buf_infos[max_frames_in_flight..],
-            } },
-            graphics_context.UpdateDescriptorInfo{ .binding = 2, .type = .combined_image_sampler, .info = .{ .image = &.{.{
+            .{ 0, .uniform_buffer, buf_infos },
+            .{ 1, .uniform_buffer, buf_infos[max_frames_in_flight..] },
+            .{ 2, .combined_image_sampler, .{
                 .sampler = sampler,
                 .image_view = texture_view,
                 .image_layout = .shader_read_only_optimal,
-            }} } },
+            } },
         }, max_frames_in_flight);
 
         const cmd_buf_handles, const cmd_buf_proxies =
