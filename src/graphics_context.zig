@@ -1313,29 +1313,29 @@ pub const GraphicsContext = struct {
 
         fn getCreateInfo(self: *const QueueAllocation, allocator: Allocator) ![]vk.DeviceQueueCreateInfo {
             var queues_creation_info: std.AutoArrayHashMapUnmanaged(u32, vk.DeviceQueueCreateInfo) = .empty;
-            try queues_creation_info.ensureTotalCapacity(allocator, 3);
+            try queues_creation_info.ensureTotalCapacity(allocator, 2);
 
             {
-                const priorities = try allocator.alloc(f32, self.graphics_queue.index + 1);
-                priorities[self.graphics_queue.index] = 0;
+                const priorities = try allocator.alloc(f32, self.present_queue.index + 1);
+                priorities[self.present_queue.index] = 1;
 
-                queues_creation_info.putAssumeCapacity(self.graphics_queue.family, vk.DeviceQueueCreateInfo{
-                    .queue_family_index = self.graphics_queue.family,
-                    .queue_count = self.graphics_queue.index + 1,
+                queues_creation_info.putAssumeCapacity(self.present_queue.family, vk.DeviceQueueCreateInfo{
+                    .queue_family_index = self.present_queue.family,
+                    .queue_count = self.present_queue.index + 1,
                     .p_queue_priorities = priorities.ptr,
                 });
             }
 
-            const present_put = queues_creation_info.getOrPutAssumeCapacity(self.present_queue.family);
-            if (present_put.found_existing) {
-                @constCast(present_put.value_ptr.p_queue_priorities)[self.present_queue.index] = 1;
+            const graphics_put = queues_creation_info.getOrPutAssumeCapacity(self.graphics_queue.family);
+            if (graphics_put.found_existing) {
+                @constCast(graphics_put.value_ptr.p_queue_priorities)[self.graphics_queue.index] = 1;
             } else {
-                const priorities = try allocator.alloc(f32, self.present_queue.index + 1);
-                priorities[self.present_queue.index] = 1;
+                const priorities = try allocator.alloc(f32, self.graphics_queue.index + 1);
+                priorities[self.graphics_queue.index] = 1;
 
-                present_put.value_ptr.* = vk.DeviceQueueCreateInfo{
-                    .queue_family_index = self.present_queue.family,
-                    .queue_count = self.present_queue.index + 1,
+                graphics_put.value_ptr.* = vk.DeviceQueueCreateInfo{
+                    .queue_family_index = self.graphics_queue.family,
+                    .queue_count = self.graphics_queue.index + 1,
                     .p_queue_priorities = priorities.ptr,
                 };
             }
