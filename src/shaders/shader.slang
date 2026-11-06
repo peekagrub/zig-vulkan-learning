@@ -13,8 +13,11 @@ struct VertexInput
     float3 pos;
     float3 color;
     float2 tex_coord;
+};
 
-    float3 instancePos;
+struct InstanceInput
+{
+    float3 pos;
     float3 axis;
     float angle;
     float scale;
@@ -28,17 +31,17 @@ struct VertexOutput
 };
 
 [shader("vertex")]
-VertexOutput vertMain(VertexInput input)
+VertexOutput vertMain(VertexInput input, InstanceInput instance)
 {
     VertexOutput output;
-    float angle = input.angle * time;
+    float angle = instance.angle * time;
 
     float s = sin(angle);
     float c = cos(angle);
 
-    float x = input.axis.x;
-    float y = input.axis.y;
-    float z = input.axis.z;
+    float x = instance.axis.x;
+    float y = instance.axis.y;
+    float z = instance.axis.z;
 
     float4x4 rotation = { c + x * x * (1 - c),
                           x * y * (1 - c) + z * s,
@@ -60,11 +63,29 @@ VertexOutput vertMain(VertexInput input)
                           0,
                           1 };
 
-    float4x4 scale = { input.scale, 0, 0, 0, 0, input.scale, 0, 0, 0, 0, input.scale, 0, 0, 0, 0, 1 };
+    float4x4 scale = { instance.scale,
+                       0,
+                       0,
+                       0,
+
+                       0,
+                       instance.scale,
+                       0,
+                       0,
+
+                       0,
+                       0,
+                       instance.scale,
+                       0,
+
+                       0,
+                       0,
+                       0,
+                       1 };
 
     float4 local_pos = mul(rotation, mul(scale, float4(input.pos, 1)));
 
-    float4 pos = float4(local_pos.xyz + input.instancePos, 1);
+    float4 pos = float4(local_pos.xyz + instance.pos, 1);
 
     output.pos = mul(mvp.proj, mul(mvp.view, mul(mvp.model, pos)));
     output.color = input.color;
