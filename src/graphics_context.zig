@@ -419,6 +419,7 @@ pub const GraphicsContext = struct {
 
         inline for (infos) |info| {
             if (info[0] != .null) {
+                @branchHint(.likely);
                 barriers[idx] = vk.ImageMemoryBarrier2{
                     .src_stage_mask = info[3],
                     .src_access_mask = info[4],
@@ -987,6 +988,8 @@ pub const GraphicsContext = struct {
         const allocator = self.heap.allocator();
 
         const physical_devices = try self.instance.enumeratePhysicalDevicesAlloc(allocator);
+
+        log.debug("{d} physical devices detected", .{physical_devices.len});
 
         if (physical_devices.len == 0) {
             log.err("No Vulkan devices detected", .{});

@@ -118,11 +118,11 @@ pub const Swapchain = struct {
         return self;
     }
 
-    pub fn recreate(self: *Self, window_extent: vk.Extent2D) !void {
+    pub fn recreate(self: *Self, window_extent: vk.Extent2D, queue: vk.QueueProxy) !void {
         const old_handle = self.handle;
         defer self.device.destroySwapchainKHR(old_handle, null);
 
-        try self.device.deviceWaitIdle();
+        try queue.waitIdle();
 
         try self.initRecycle(window_extent);
         try self.reuseSwapImages();

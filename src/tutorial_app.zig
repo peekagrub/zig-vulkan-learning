@@ -660,6 +660,8 @@ pub const TutorialApp = struct {
         const start_time = Io.Clock.Timestamp.now(self.io, .real);
 
         while (!self.window.shouldClose()) {
+            @branchHint(.likely);
+
             _ = self.heap.reset(.retain_capacity);
             glfw.pollEvents();
 
@@ -676,7 +678,7 @@ pub const TutorialApp = struct {
 
             const image = self.sc.acquireNextImage(index) catch |err| {
                 if (err == error.OutOfDateKHR) {
-                    try self.sc.recreate(getFramebufferExtent(self.window));
+                    try self.sc.recreate(getFramebufferExtent(self.window), self.gc.present_queue);
 
                     try self.updateProjectionBuffers();
                     continue;
@@ -694,7 +696,7 @@ pub const TutorialApp = struct {
 
             const present_state = try self.sc.present(self.gc.present_queue);
             if (present_state == .suboptimal) {
-                try self.sc.recreate(getFramebufferExtent(self.window));
+                try self.sc.recreate(getFramebufferExtent(self.window), self.gc.present_queue);
 
                 try self.updateProjectionBuffers();
             }
@@ -792,6 +794,7 @@ pub const TutorialApp = struct {
                 .clear_value = .{ .color = .{ .float_32 = .{ 0, 0, 0, 0 } } },
             }
         else blk: {
+            @branchHint(.likely);
             transition_infos[2][0] = self.sc.color_image.handle;
 
             break :blk vk.RenderingAttachmentInfo{
