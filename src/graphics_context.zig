@@ -45,8 +45,8 @@ pub const GraphicsContext = struct {
     descriptor_pool: vk.DescriptorPool = .null,
     descriptor_sets: []vk.DescriptorSet = undefined,
 
-    pipeline: vk.Pipeline = .null,
-    pipeline_layout: vk.PipelineLayout = .null,
+    graphics_pipeline: vk.Pipeline = .null,
+    graphics_pipeline_layout: vk.PipelineLayout = .null,
 
     graphics_command_pool: vk.CommandPool = .null,
     transfer_command_pool: vk.CommandPool = .null,
@@ -332,13 +332,13 @@ pub const GraphicsContext = struct {
         }
     }
 
-    pub fn allocGraphicsCommandBuffers(self: *const Self, count: u32) ![]vk.CommandBuffer {
+    pub fn allocGraphicsCommandBuffers(self: *const Self, count: u32, level: vk.CommandBufferLevel) ![]vk.CommandBuffer {
         const command_buffers = try self.gpa.alloc(vk.CommandBuffer, count);
         errdefer self.gpa.free(command_buffers);
 
         try self.device.allocateCommandBuffers(&vk.CommandBufferAllocateInfo{
             .command_pool = self.graphics_command_pool,
-            .level = .primary,
+            .level = level,
             .command_buffer_count = count,
         }, command_buffers.ptr);
 
@@ -829,8 +829,8 @@ pub const GraphicsContext = struct {
 
         try self.createGraphicsPipeline();
         errdefer {
-            self.device.destroyPipeline(self.pipeline, null);
-            self.device.destroyPipelineLayout(self.pipeline_layout, null);
+            self.device.destroyPipeline(self.graphics_pipeline, null);
+            self.device.destroyPipelineLayout(self.graphics_pipeline_layout, null);
         }
 
         try self.createCommandPools();
@@ -1036,31 +1036,31 @@ pub const GraphicsContext = struct {
             vk.PhysicalDeviceVulkan13Features,
             vk.PhysicalDevicePresentModeFifoLatestReadyFeaturesKHR,
             vk.PhysicalDeviceExtendedDynamicStateFeaturesEXT,
+            vk.PhysicalDeviceDynamicRenderingLocalReadFeatures,
+            vk.PhysicalDeviceInheritedViewportScissorFeaturesNV,
         };
 
-        var device_creation_chain: DeviceCreationChain = .{
-            .{
-                .queue_create_info_count = @intCast(queues_create_info.len),
-                .p_queue_create_infos = queues_create_info.ptr,
-                .enabled_extension_count = @intCast(device_extensions.items.len),
-                .pp_enabled_extension_names = device_extensions.items.ptr,
+        var device_creation_chain: DeviceCreationChain = .{ .{
+            .queue_create_info_count = @intCast(queues_create_info.len),
+            .p_queue_create_infos = queues_create_info.ptr,
+            .enabled_extension_count = @intCast(device_extensions.items.len),
+            .pp_enabled_extension_names = device_extensions.items.ptr,
+        }, .{
+            .features = .{
+                .sampler_anisotropy = .fromBool(self.has_anisotropy),
             },
-            .{
-                .features = .{
-                    .sampler_anisotropy = .fromBool(self.has_anisotropy),
-                },
-            },
-            .{
-                .synchronization_2 = .true,
-                .dynamic_rendering = .true,
-            },
-            .{
-                .present_mode_fifo_latest_ready = .fromBool(self.has_fifo_latest_ready),
-            },
-            .{
-                .extended_dynamic_state = .true,
-            },
-        };
+        }, .{
+            .synchronization_2 = .true,
+            .dynamic_rendering = .true,
+        }, .{
+            .present_mode_fifo_latest_ready = .fromBool(self.has_fifo_latest_ready),
+        }, .{
+            .extended_dynamic_state = .true,
+        }, .{
+            .dynamic_rendering_local_read = .true,
+        }, .{
+            .inherited_viewport_scissor_2d = .true,
+        } };
         util.chain_tuple(&device_creation_chain);
 
         const device = try self.instance.createDevice(self.physical_device, &device_creation_chain[0], null);
@@ -1277,7 +1277,7 @@ pub const GraphicsContext = struct {
             .p_dynamic_states = dynamic_states.ptr,
         };
 
-        self.pipeline_layout = try self.device.createPipelineLayout(&vk.PipelineLayoutCreateInfo{
+        self.graphics_pipeline_layout = try self.device.createPipelineLayout(&vk.PipelineLayoutCreateInfo{
             .set_layout_count = 1,
             .p_set_layouts = &.{self.descriptor_set_layout},
         }, null);
@@ -1308,7 +1308,7 @@ pub const GraphicsContext = struct {
                 .p_depth_stencil_state = &depth_stencil_state,
                 .p_color_blend_state = &color_blend_state,
                 .p_dynamic_state = &dynamic_state,
-                .layout = self.pipeline_layout,
+                .layout = self.graphics_pipeline_layout,
                 .subpass = 0,
                 .base_pipeline_index = -1,
             },
@@ -1326,7 +1326,7 @@ pub const GraphicsContext = struct {
             .null,
             &.{graphics_pipeline_create_info[0]},
             null,
-            @ptrCast(&self.pipeline),
+            @ptrCast(&self.graphics_pipeline),
         );
     }
 
@@ -1498,13 +1498,14 @@ pub const GraphicsContext = struct {
             vk.PhysicalDeviceVulkan13Features,
             vk.PhysicalDevicePresentModeFifoLatestReadyFeaturesKHR,
             vk.PhysicalDeviceExtendedDynamicStateFeaturesEXT,
+            vk.PhysicalDeviceDynamicRenderingLocalReadFeatures,
+            vk.PhysicalDeviceInheritedViewportScissorFeaturesNV,
         };
 
         var feature_chain = PhysicalDeviceFeatureChain{
-            .{ .features = undefined },
-            .{},
-            .{},
-            .{},
+            .{ .features = undefined }, .{},
+            .{},                        .{},
+            .{},                        .{},
         };
         util.chain_tuple(&feature_chain);
 
@@ -1513,14 +1514,18 @@ pub const GraphicsContext = struct {
         const base, 
         const vulkan_13, 
         const present_mode,
-        const dynamic_state =
+        const dynamic_state,
+        const local_read,
+        const inherited_viewport =
             feature_chain;
         // zig fmt: on
 
         const supports_required_features =
             vulkan_13.dynamic_rendering == .true and
             vulkan_13.synchronization_2 == .true and
-            dynamic_state.extended_dynamic_state == .true;
+            dynamic_state.extended_dynamic_state == .true and
+            local_read.dynamic_rendering_local_read == .true and
+            inherited_viewport.inherited_viewport_scissor_2d == .true;
         if (!supports_required_features) {
             log.debug("Does not support required features", .{});
             return error.DeviceFeaturesNotSupported;
@@ -1648,8 +1653,8 @@ pub const GraphicsContext = struct {
         self.device.destroyCommandPool(self.transfer_command_pool, null);
         self.device.destroyCommandPool(self.graphics_command_pool, null);
 
-        self.device.destroyPipeline(self.pipeline, null);
-        self.device.destroyPipelineLayout(self.pipeline_layout, null);
+        self.device.destroyPipeline(self.graphics_pipeline, null);
+        self.device.destroyPipelineLayout(self.graphics_pipeline_layout, null);
 
         self.gpa.free(self.descriptor_sets);
         self.device.destroyDescriptorPool(self.descriptor_pool, null);

@@ -6,6 +6,7 @@ const stbi = @import("stb_image");
 const glm = @import("glm").as(f32, .Vulkan);
 
 const glfw = @import("glfw.zig");
+const util = @import("util.zig");
 const mesh_zig = @import("mesh.zig");
 const img = @import("image.zig");
 const buffer = @import("buffer.zig");
@@ -48,7 +49,8 @@ pub const TutorialApp = struct {
     frame_index: u64 = 0,
     draw_fences: []vk.Fence,
 
-    cmd_buf_handles: []vk.CommandBuffer,
+    primary_cmd_bufs: []vk.CommandBuffer,
+    secondary_cmd_bufs: []vk.CommandBuffer,
     cmd_buf_proxies: []vk.CommandBufferProxy,
 
     texture: img.Image,
@@ -106,7 +108,8 @@ pub const TutorialApp = struct {
         self.deinitFences();
         self.gpa.free(self.draw_fences);
 
-        self.gc.freeGraphicsCommandBuffers(self.cmd_buf_handles);
+        self.gc.freeGraphicsCommandBuffers(self.primary_cmd_bufs);
+        self.gc.freeGraphicsCommandBuffers(self.secondary_cmd_bufs);
         self.gpa.free(self.cmd_buf_proxies);
 
         self.sc.deinit();
@@ -181,8 +184,9 @@ pub const TutorialApp = struct {
             } },
         }, max_frames_in_flight);
 
-        const cmd_buf_handles, const cmd_buf_proxies =
+        const primary_cmd_bufs, const secondary_cmd_bufs, const cmd_proxies =
             try allocCommandBuffers(&gc, gc.device.wrapper, gpa);
+        const secondary_cmd_proxies = cmd_proxies[max_frames_in_flight..];
 
         const draw_fences = try allocDrawFences(&gc.device, gpa);
 
@@ -199,6 +203,21 @@ pub const TutorialApp = struct {
         // zig fmt: on
             try createDataBuffers(&gc, vertices, instances, indices);
 
+        try recordSecondaryCommandBuffer(
+            secondary_cmd_proxies,
+            data_buffers[0].handle,
+            data_buffers[1].handle,
+            data_buffers[2].handle,
+            @intCast(indices.len),
+            @intCast(instances.len),
+            gc.graphics_pipeline,
+            gc.graphics_pipeline_layout,
+            sc.surface_format.format,
+            sc.depth_format,
+            sc.sample_count,
+            gc.descriptor_sets,
+        );
+
         try gc.releaseTransportCommand(buf_cmd_buf, buf_fence);
 
         return Self{
@@ -209,8 +228,9 @@ pub const TutorialApp = struct {
             .gc = gc,
             .sc = sc,
             .draw_fences = draw_fences,
-            .cmd_buf_handles = cmd_buf_handles,
-            .cmd_buf_proxies = cmd_buf_proxies,
+            .primary_cmd_bufs = primary_cmd_bufs,
+            .secondary_cmd_bufs = secondary_cmd_bufs,
+            .cmd_buf_proxies = cmd_proxies,
             .instance_count = @intCast(instances.len),
             .index_count = @intCast(indices.len),
             .texture = texture,
@@ -253,18 +273,25 @@ pub const TutorialApp = struct {
         gc: *const GraphicsContext,
         wrapper: *const vk.CommandBufferProxy.Wrapper,
         allocator: Allocator,
-    ) !struct { []vk.CommandBuffer, []vk.CommandBufferProxy } {
-        const handles = try gc.allocGraphicsCommandBuffers(max_frames_in_flight);
-        errdefer gc.freeGraphicsCommandBuffers(handles);
+    ) !struct { []vk.CommandBuffer, []vk.CommandBuffer, []vk.CommandBufferProxy } {
+        const primary_handles = try gc.allocGraphicsCommandBuffers(max_frames_in_flight, .primary);
+        errdefer gc.freeGraphicsCommandBuffers(primary_handles);
 
-        const proxies = try allocator.alloc(vk.CommandBufferProxy, max_frames_in_flight);
+        const secondary_handles = try gc.allocGraphicsCommandBuffers(max_frames_in_flight, .secondary);
+        errdefer gc.freeGraphicsCommandBuffers(secondary_handles);
+
+        const proxies = try allocator.alloc(vk.CommandBufferProxy, max_frames_in_flight * 2);
         errdefer allocator.free(proxies);
 
-        for (proxies, handles) |*proxy, handle| {
+        for (proxies[0..max_frames_in_flight], primary_handles) |*proxy, handle| {
             proxy.* = .init(handle, wrapper);
         }
 
-        return .{ handles, proxies };
+        for (proxies[max_frames_in_flight..], secondary_handles) |*proxy, handle| {
+            proxy.* = .init(handle, wrapper);
+        }
+
+        return .{ primary_handles, secondary_handles, proxies };
     }
 
     fn createInstanceData(allocator: Allocator, io: Io) ![]Instance {
@@ -793,6 +820,7 @@ pub const TutorialApp = struct {
         };
 
         const render_info = vk.RenderingInfo{
+            .flags = .{ .contents_secondary_command_buffers = true },
             .render_area = .{
                 .offset = .{ .x = 0, .y = 0 },
                 .extent = self.sc.swapchain_extent,
@@ -808,7 +836,6 @@ pub const TutorialApp = struct {
             cmd_proxy.beginRendering(&render_info);
             defer cmd_proxy.endRendering();
 
-            cmd_proxy.bindPipeline(.graphics, self.gc.pipeline);
             cmd_proxy.setViewport(0, &.{vk.Viewport{
                 .x = 0,
                 .y = 0,
@@ -821,18 +848,7 @@ pub const TutorialApp = struct {
                 .offset = .{ .x = 0, .y = 0 },
                 .extent = self.sc.swapchain_extent,
             }});
-            cmd_proxy.bindVertexBuffers(0, &.{self.vertex_buffer.handle}, &.{0});
-            cmd_proxy.bindVertexBuffers(1, &.{self.instance_buffer.handle}, &.{0});
-            cmd_proxy.bindIndexBuffer(self.index_buffer.handle, 0, .uint32);
-            cmd_proxy.bindDescriptorSets2(&vk.BindDescriptorSetsInfo{
-                .stage_flags = .{ .vertex = true },
-                .layout = self.gc.pipeline_layout,
-                .first_set = 0,
-                .descriptor_set_count = 1,
-                .p_descriptor_sets = &.{self.gc.descriptor_sets[index]},
-            });
-
-            cmd_proxy.drawIndexed(self.index_count, self.instance_count, 0, 0, 0);
+            cmd_proxy.executeCommands(&.{self.secondary_cmd_bufs[index]});
         }
 
         self.gc.transitionImageLayout(cmd_proxy, .{
@@ -851,9 +867,77 @@ pub const TutorialApp = struct {
         try cmd_proxy.endCommandBuffer();
     }
 
+    fn recordSecondaryCommandBuffer(
+        cmd_bufs: []vk.CommandBufferProxy,
+        vertex_buffer: vk.Buffer,
+        instance_buffer: vk.Buffer,
+        index_buffer: vk.Buffer,
+        index_count: u32,
+        instance_count: u32,
+        pipeline: vk.Pipeline,
+        pipeline_layout: vk.PipelineLayout,
+        color_format: vk.Format,
+        depth_format: vk.Format,
+        samples: vk.SampleCountFlags,
+        descriptor_sets: []vk.DescriptorSet,
+    ) !void {
+        const CommandBufferInheritanceChain = struct {
+            vk.CommandBufferInheritanceInfo,
+            vk.CommandBufferInheritanceRenderingInfo,
+            vk.CommandBufferInheritanceViewportScissorInfoNV,
+        };
+
+        var chain = CommandBufferInheritanceChain{
+            vk.CommandBufferInheritanceInfo{
+                .subpass = 0,
+                .occlusion_query_enable = .false,
+            },
+            vk.CommandBufferInheritanceRenderingInfo{
+                .view_mask = 0,
+                .color_attachment_count = 1,
+                .p_color_attachment_formats = &.{color_format},
+                .depth_attachment_format = depth_format,
+                .stencil_attachment_format = .undefined,
+                .rasterization_samples = samples,
+            },
+            vk.CommandBufferInheritanceViewportScissorInfoNV{
+                .viewport_scissor_2d = .true,
+                .viewport_depth_count = 1,
+                .p_viewport_depths = &vk.Viewport{
+                    .x = 0,
+                    .y = 0,
+                    .width = 0,
+                    .height = 0,
+                    .min_depth = 0,
+                    .max_depth = 1,
+                },
+            },
+        };
+
+        util.chain_tuple(&chain);
+
+        for (cmd_bufs, descriptor_sets) |cmd_buf, set| {
+            try cmd_buf.beginCommandBuffer(&vk.CommandBufferBeginInfo{
+                .flags = .{ .simultaneous_use = true, .render_pass_continue = true },
+                .p_inheritance_info = &chain[0],
+            });
+
+            cmd_buf.bindPipeline(.graphics, pipeline);
+            cmd_buf.bindVertexBuffers(0, &.{vertex_buffer}, &.{0});
+            cmd_buf.bindVertexBuffers(1, &.{instance_buffer}, &.{0});
+            cmd_buf.bindIndexBuffer(index_buffer, 0, .uint32);
+
+            cmd_buf.bindDescriptorSets(.graphics, pipeline_layout, 0, &.{set}, null);
+
+            cmd_buf.drawIndexed(index_count, instance_count, 0, 0, 0);
+
+            try cmd_buf.endCommandBuffer();
+        }
+    }
+
     fn submitFrame(self: *const Self, semaphore: vk.Semaphore, index: usize) !void {
         const command_buffer_info = vk.CommandBufferSubmitInfo{
-            .command_buffer = self.cmd_buf_handles[index],
+            .command_buffer = self.primary_cmd_bufs[index],
             .device_mask = 1,
         };
         const wait_semaphore_info = vk.SemaphoreSubmitInfo{

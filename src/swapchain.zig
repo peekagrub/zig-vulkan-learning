@@ -39,6 +39,7 @@ pub const Swapchain = struct {
     swap_images: []SwapImage = undefined,
 
     depth_format: vk.Format = .undefined,
+    sample_count: vk.SampleCountFlags = .{ .@"1" = true },
 
     helper_images: ?img.ImageBatch(2) = null,
     depth_image: Image = .{},
@@ -346,6 +347,8 @@ pub const Swapchain = struct {
         self.depth_format = try graphics_context.findDepthFormat(self.instance, self.physical_device);
 
         const samples = graphics_context.findSampleCount(self.instance, self.physical_device);
+
+        self.sample_count = samples;
 
         if (samples.@"1") {
             self.depth_image = try img.Image.init(
