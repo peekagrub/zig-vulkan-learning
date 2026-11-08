@@ -551,8 +551,8 @@ pub const GraphicsContext = struct {
         var total_usage = vk.BufferUsageFlags{ .transfer_dst = true };
 
         inline for (infos, &sizes) |field, *size| {
-            total_usage = total_usage.merge(field[2]);
-            size.* = @sizeOf(field[0]) * field[1].len;
+            total_usage = total_usage.merge(field[1]);
+            size.* = @sizeOf(@TypeOf(field[0][0])) * field[0].len;
         }
 
         const buffer_family = try self.queue_allocation.getBufferFamily();
@@ -602,16 +602,18 @@ pub const GraphicsContext = struct {
 
         var offset: vk.DeviceSize = 0;
 
+        const transfer_dst = vk.BufferUsageFlags{ .transfer_dst = true };
+
         inline for (infos, sizes, &dest_buffers) |field, size, *dest_buffer| {
             {
                 try staging_buffer.map(offset, size, self.device);
                 defer staging_buffer.unmap(self.device);
-                try staging_buffer.copyTo(field[0], field[1]);
+                try staging_buffer.copyTo(field[0]);
             }
 
             dest_buffer.* = try buffer.Buffer.initAllocated(
                 size,
-                field[2].merge(.{ .transfer_dst = true }),
+                transfer_dst.merge(field[1]),
                 memory,
                 offset,
                 &.{buffer_family},
@@ -668,7 +670,7 @@ pub const GraphicsContext = struct {
             try staging_buffer.map(0, pixels.len, self.device);
             defer staging_buffer.unmap(self.device);
 
-            try staging_buffer.copyTo(u8, pixels);
+            try staging_buffer.copyTo(pixels);
         }
 
         const image = try img.Image.init(

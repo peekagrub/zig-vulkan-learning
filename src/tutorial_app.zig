@@ -374,9 +374,9 @@ pub const TutorialApp = struct {
         log.debug("creating index buffer of size 0x{x} for {} indices", .{ indices_size, indices.len });
 
         const data_buffers, const data_memory = try gc.stagingBufferInitCopyMultiple(.{
-            StagingBufferCopyMultipleInfo(Vertex){ Vertex, vertices, .{ .vertex_buffer = true } },
-            .{ Instance, instances, vk.BufferUsageFlags{ .vertex_buffer = true } },
-            .{ Index, indices, vk.BufferUsageFlags{ .index_buffer = true } },
+            .{ vertices, vk.BufferUsageFlags{ .vertex_buffer = true } },
+            .{ instances, vk.BufferUsageFlags{ .vertex_buffer = true } },
+            .{ indices, vk.BufferUsageFlags{ .index_buffer = true } },
         }, .{ .device_local = true }, copy_cmd_buf);
 
         try copy_cmd_buf.endCommandBuffer();

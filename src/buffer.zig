@@ -204,7 +204,9 @@ pub const Buffer = struct {
         }
     }
 
-    pub fn copyTo(self: *Buffer, SourceType: type, src: []const SourceType) !void {
+    pub fn copyTo(self: *Buffer, src: anytype) !void {
+        const SourceType = @TypeOf(src[0]);
+
         if (self.host_memory) |memory| {
             if (self.mapped_size < @sizeOf(SourceType) * src.len) {
                 return error.InsufficientMappedMemory;
