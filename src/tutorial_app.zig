@@ -11,6 +11,7 @@ const mesh_zig = @import("mesh.zig");
 const img = @import("image.zig");
 const buffer = @import("buffer.zig");
 const ub = @import("uniform_buffer.zig");
+const part = @import("partical.zig");
 const swapchain = @import("swapchain.zig");
 const graphics_context = @import("graphics_context.zig");
 
@@ -18,6 +19,7 @@ const BufferInitMultipleInfo = graphics_context.BufferInitMultipleInfo;
 const StagingBufferCopyMultipleInfo = graphics_context.StagingBufferCopyMultipleInfo;
 const LayoutTransitionInfo = graphics_context.LayoutTransitionInfo;
 
+const Particle = part.Particle;
 const Buffer = buffer.Buffer;
 const Swapchain = swapchain.Swapchain;
 const GraphicsContext = graphics_context.GraphicsContext;
@@ -33,6 +35,7 @@ const ArenaAllocator = std.heap.ArenaAllocator;
 const log = std.log.scoped(.app);
 
 pub const max_frames_in_flight = 2;
+const particle_count = 8192;
 
 pub const TutorialApp = struct {
     const Self = @This();
@@ -61,15 +64,18 @@ pub const TutorialApp = struct {
     index_count: u32,
 
     data_memory: vk.DeviceMemory,
-    vertex_buffer: Buffer,
-    instance_buffer: Buffer,
-    index_buffer: Buffer,
+    vertex_buffer: vk.Buffer,
+    instance_buffer: vk.Buffer,
+    index_buffer: vk.Buffer,
 
-    uniform_device_memory: vk.DeviceMemory,
+    uniform_memory: vk.DeviceMemory,
     uniform_offsets: []vk.DeviceSize,
     projection_offsets: []vk.DeviceSize,
     time_offsets: []vk.DeviceSize,
-    uniform_buffers: []Buffer,
+    uniform_buffers: []vk.Buffer,
+
+    shader_storage_memory: vk.DeviceMemory,
+    shader_storage_buffers: []vk.Buffer,
 
     pub fn init(gpa: Allocator, heap: *ArenaAllocator, io: Io) !Self {
         return initInner(gpa, heap, io) catch |err| {
@@ -88,16 +94,22 @@ pub const TutorialApp = struct {
     pub fn deinit(self: *const Self) void {
         self.gc.device.deviceWaitIdle() catch {};
 
+        for (self.shader_storage_buffers) |buf| {
+            self.gc.device.destroyBuffer(buf, null);
+        }
+        self.gpa.free(self.shader_storage_buffers);
+        self.gc.device.freeMemory(self.shader_storage_memory, null);
+
         for (self.uniform_buffers) |buf| {
-            buf.deinit(self.gc.device);
+            self.gc.device.destroyBuffer(buf, null);
         }
         self.gpa.free(self.uniform_buffers);
         self.gpa.free(self.uniform_offsets);
-        self.gc.device.freeMemory(self.uniform_device_memory, null);
+        self.gc.device.freeMemory(self.uniform_memory, null);
 
-        self.vertex_buffer.deinit(self.gc.device);
-        self.instance_buffer.deinit(self.gc.device);
-        self.index_buffer.deinit(self.gc.device);
+        self.gc.device.destroyBuffer(self.vertex_buffer, null);
+        self.gc.device.destroyBuffer(self.instance_buffer, null);
+        self.gc.device.destroyBuffer(self.index_buffer, null);
 
         self.gc.device.destroySampler(self.sampler, null);
         self.gc.device.destroyImageView(self.texture_view, null);
@@ -142,10 +154,29 @@ pub const TutorialApp = struct {
         var gc = try GraphicsContext.init(window, gpa, heap.allocator(), io);
         errdefer gc.deinit();
 
-        const texture, const texture_view, const sampler, const tex_cmd_buf, const tex_fence = try createTextureResources(
-            &gc,
-            own_heap.allocator(),
-        );
+        const texture, const texture_view, const sampler, const tex_cmd_buf, const tex_fence =
+            try createTextureResources(&gc);
+
+        const instances = try createInstanceData(own_heap.allocator(), io);
+        const vertices, const indices = try loadModelData(own_heap.allocator(), io);
+
+        // zig fmt: off
+        const data_buffers, 
+        const data_memory, 
+        const buf_cmd_buf, 
+        const buf_fence = 
+        // zig fmt: on
+            try createDataBuffers(&gc, vertices, instances, indices);
+
+        const particles = try createShaderStorageData(getFramebufferExtent(window), own_heap.allocator(), io);
+
+        // zig fmt: off
+        const shader_storage_buffers, 
+        const shader_storage_memory,
+        const ssb_cmd_buf,
+        const ssb_fence = 
+        // zig fmt: on
+            try createShaderStorageBuffers(&gc, particles, gpa);
 
         var sc = try Swapchain.init(
             getFramebufferExtent(window),
@@ -155,17 +186,15 @@ pub const TutorialApp = struct {
         );
         errdefer sc.deinit();
 
-        const uniform_buffers, const uniform_memory, const uniform_offsets = try createUniformBuffers(
-            &gc,
-            sc.swapchain_extent,
-            gpa,
-        );
+        const uniform_buffers, const uniform_memory, const uniform_offsets =
+            try createUniformBuffers(&gc, sc.swapchain_extent, gpa);
 
-        try gc.allocDescriptorSets(max_frames_in_flight);
+        try gc.allocGraphicsDescriptorSets(max_frames_in_flight);
+        try gc.allocComputeDescriptorSets(max_frames_in_flight);
 
         var buf_infos: [max_frames_in_flight * 2]vk.DescriptorBufferInfo = undefined;
         for (uniform_buffers, &buf_infos) |buf, *buf_info| {
-            buf_info.* = .{ .buffer = buf.handle, .offset = 0, .range = buf.size };
+            buf_info.* = .{ .buffer = buf, .offset = 0, .range = vk.WHOLE_SIZE };
         }
 
         log.debug("Image info: {any}", .{.{
@@ -182,32 +211,17 @@ pub const TutorialApp = struct {
                 .image_view = texture_view,
                 .image_layout = .shader_read_only_optimal,
             } },
-        }, max_frames_in_flight);
+        }, max_frames_in_flight, .graphics);
 
         const primary_cmd_bufs, const secondary_cmd_bufs, const cmd_proxies =
             try allocCommandBuffers(&gc, gc.device.wrapper, gpa);
         const secondary_cmd_proxies = cmd_proxies[max_frames_in_flight..];
 
-        const draw_fences = try allocDrawFences(&gc.device, gpa);
-
-        const instances = try createInstanceData(own_heap.allocator(), io);
-        const vertices, const indices = try loadModelData(own_heap.allocator(), io);
-
-        try gc.releaseTransportCommand(tex_cmd_buf, tex_fence);
-
-        // zig fmt: off
-        const data_buffers, 
-        const data_memory, 
-        const buf_cmd_buf, 
-        const buf_fence = 
-        // zig fmt: on
-            try createDataBuffers(&gc, vertices, instances, indices);
-
         try recordSecondaryCommandBuffer(
             secondary_cmd_proxies,
-            data_buffers[0].handle,
-            data_buffers[1].handle,
-            data_buffers[2].handle,
+            data_buffers[0],
+            data_buffers[1],
+            data_buffers[2],
             @intCast(indices.len),
             @intCast(instances.len),
             gc.graphics_pipeline,
@@ -215,10 +229,12 @@ pub const TutorialApp = struct {
             sc.surface_format.format,
             sc.depth_format,
             sc.sample_count,
-            gc.descriptor_sets,
+            gc.graphics_descriptor_sets,
         );
 
-        try gc.releaseTransportCommand(buf_cmd_buf, buf_fence);
+        const draw_fences = try allocDrawFences(&gc.device, gpa);
+
+        try gc.releaseTransportCommands(&.{ tex_cmd_buf, buf_cmd_buf, ssb_cmd_buf }, &.{ tex_fence, buf_fence, ssb_fence });
 
         return Self{
             .io = io,
@@ -240,11 +256,13 @@ pub const TutorialApp = struct {
             .vertex_buffer = data_buffers[0],
             .instance_buffer = data_buffers[1],
             .index_buffer = data_buffers[2],
-            .uniform_device_memory = uniform_memory,
+            .uniform_memory = uniform_memory,
             .uniform_offsets = uniform_offsets,
             .projection_offsets = uniform_offsets[0..max_frames_in_flight],
             .time_offsets = uniform_offsets[max_frames_in_flight..],
             .uniform_buffers = uniform_buffers,
+            .shader_storage_memory = shader_storage_memory,
+            .shader_storage_buffers = shader_storage_buffers,
         };
     }
 
@@ -321,6 +339,36 @@ pub const TutorialApp = struct {
         return instances;
     }
 
+    fn createShaderStorageData(window_extent: vk.Extent2D, allocator: Allocator, io: Io) ![]Particle {
+        const particles = try allocator.alloc(Particle, particle_count);
+        errdefer allocator.free(particles);
+
+        var buf: [64 / 8]u8 = undefined;
+        io.random(&buf);
+
+        const seed: *align(1) u64 = @ptrCast(@alignCast(&buf));
+
+        var random_gen = std.Random.DefaultPrng.init(seed.*);
+        const random = random_gen.random();
+
+        const width: f32 = @floatFromInt(window_extent.width);
+        const height: f32 = @floatFromInt(window_extent.height);
+
+        for (particles) |*particle| {
+            const r = 0.25 * @sqrt(random.float(f32));
+            const theta = random.float(f32) * 2 * std.math.pi;
+            const x = r * @cos(theta) * height / width;
+            const y = r * @sin(theta);
+            particle.* = .{
+                .position = .new(x, y),
+                .color = .new(random.float(f32), random.float(f32), random.float(f32), 1),
+                .velocity = glm.vec2(x, y).normalize().scale(0.00025),
+            };
+        }
+
+        return particles;
+    }
+
     fn loadModelData(allocator: Allocator, io: Io) !struct { []Vertex, []Index } {
         const model_path = "./models/viking_room.obj";
 
@@ -387,7 +435,7 @@ pub const TutorialApp = struct {
         vertices: []Vertex,
         instances: []Instance,
         indices: []Index,
-    ) !struct { [3]Buffer, vk.DeviceMemory, vk.CommandBuffer, vk.Fence } {
+    ) !struct { [3]vk.Buffer, vk.DeviceMemory, vk.CommandBuffer, vk.Fence } {
         const copy_cmd_buf = try gc.obtainTransportCommand();
 
         try copy_cmd_buf.beginCommandBuffer(&vk.CommandBufferBeginInfo{ .flags = .{
@@ -400,7 +448,7 @@ pub const TutorialApp = struct {
         log.debug("creating vertex buffer of size 0x{x} for {} vertices", .{ vertices_size, vertices.len });
         log.debug("creating index buffer of size 0x{x} for {} indices", .{ indices_size, indices.len });
 
-        const data_buffers, const data_memory = try gc.stagingBufferInitCopyMultiple(.{
+        const buffers, const data_memory = try gc.stagingBufferInitCopyMultiple(.{
             .{ vertices, vk.BufferUsageFlags{ .vertex_buffer = true } },
             .{ instances, vk.BufferUsageFlags{ .vertex_buffer = true } },
             .{ indices, vk.BufferUsageFlags{ .index_buffer = true } },
@@ -408,6 +456,12 @@ pub const TutorialApp = struct {
 
         try copy_cmd_buf.endCommandBuffer();
         const fence = try gc.submitTransportCommand(copy_cmd_buf.handle);
+
+        var data_buffers: [3]vk.Buffer = @splat(.null);
+
+        for (&data_buffers, buffers) |*data_buf, buf| {
+            data_buf.* = buf.handle;
+        }
 
         return .{
             data_buffers,
@@ -422,11 +476,11 @@ pub const TutorialApp = struct {
         swapchain_extent: vk.Extent2D,
         allocator: Allocator,
     ) !struct {
-        []buffer.Buffer,
+        []vk.Buffer,
         vk.DeviceMemory,
         []vk.DeviceSize,
     } {
-        const uniform_buffers = try allocator.alloc(buffer.Buffer, max_frames_in_flight * 2);
+        const uniform_buffers = try allocator.alloc(vk.Buffer, max_frames_in_flight * 2);
         errdefer allocator.free(uniform_buffers);
 
         const address_offsets = try allocator.alloc(vk.DeviceSize, max_frames_in_flight * 2);
@@ -449,7 +503,9 @@ pub const TutorialApp = struct {
             .{ .host_visible = true, .host_coherent = true },
         );
 
-        @memcpy(uniform_buffers, &buffers);
+        for (uniform_buffers, buffers) |*uniform_buffer, buf| {
+            uniform_buffer.* = buf.handle;
+        }
 
         var running_offset: vk.DeviceSize = 0;
 
@@ -485,14 +541,51 @@ pub const TutorialApp = struct {
         };
     }
 
-    fn createTextureResources(gc: *GraphicsContext, allocator: Allocator) !struct {
+    fn createShaderStorageBuffers(
+        gc: *GraphicsContext,
+        particles: []const Particle,
+        allocator: Allocator,
+    ) !struct { []vk.Buffer, vk.DeviceMemory, vk.CommandBuffer, vk.Fence } {
+        const copy_cmd_buf = try gc.obtainTransportCommand();
+
+        try copy_cmd_buf.beginCommandBuffer(&vk.CommandBufferBeginInfo{ .flags = .{
+            .one_time_submit = true,
+        } });
+
+        const buffers, const memory = try gc.stagingBufferInitCopySameMultiple(
+            particles,
+            @sizeOf(Particle) * particles.len,
+            max_frames_in_flight,
+            .{ .vertex_buffer = true, .storage_buffer = true },
+            .{ .device_local = true },
+            copy_cmd_buf,
+        );
+
+        const shader_storage_buffers = try allocator.alloc(vk.Buffer, max_frames_in_flight);
+        errdefer allocator.free(shader_storage_buffers);
+
+        for (shader_storage_buffers, buffers) |*ssb, buf| {
+            ssb.* = buf.handle;
+        }
+
+        try copy_cmd_buf.endCommandBuffer();
+        const fence = try gc.submitTransportCommand(copy_cmd_buf.handle);
+
+        return .{
+            shader_storage_buffers,
+            memory,
+            copy_cmd_buf.handle,
+            fence,
+        };
+    }
+
+    fn createTextureResources(gc: *GraphicsContext) !struct {
         img.Image,
         vk.ImageView,
         vk.Sampler,
         vk.CommandBuffer,
         vk.Fence,
     } {
-        _ = allocator; // autofix
         var tex_width: c_int = undefined;
         var tex_height: c_int = undefined;
         var tex_channels: c_int = undefined;
@@ -705,7 +798,7 @@ pub const TutorialApp = struct {
 
     fn updateTime(self: *Self, time_seconds: f32, index: u64) !void {
         const data = try self.gc.device.mapMemory(
-            self.uniform_device_memory,
+            self.uniform_memory,
             self.time_offsets[index],
             @sizeOf(ub.Time),
             .{},
@@ -714,12 +807,12 @@ pub const TutorialApp = struct {
         const time: *ub.Time = @ptrCast(@alignCast(data));
         time.* = time_seconds;
 
-        self.gc.device.unmapMemory(self.uniform_device_memory);
+        self.gc.device.unmapMemory(self.uniform_memory);
     }
 
     fn updateProjectionBuffers(self: *Self) !void {
         const data = try self.gc.device.mapMemory(
-            self.uniform_device_memory,
+            self.uniform_memory,
             self.projection_offsets[0],
             self.projection_offsets[self.projection_offsets.len - 1] + @sizeOf(ub.ProjectionMatrices),
             .{},
@@ -734,7 +827,7 @@ pub const TutorialApp = struct {
             projection_matrices.update(self.sc.swapchain_extent);
         }
 
-        self.gc.device.unmapMemory(self.uniform_device_memory);
+        self.gc.device.unmapMemory(self.uniform_memory);
     }
 
     fn drawFrame(self: *Self, image: swapchain.SwapImage, index: u64) !void {

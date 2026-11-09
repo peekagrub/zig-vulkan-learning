@@ -39,14 +39,21 @@ pub const GraphicsContext = struct {
     queue_allocation: QueueAllocation = undefined,
 
     present_queue: vk.QueueProxy = undefined,
-    graphics_queue: vk.QueueProxy = undefined,
+    graphics_compute_queue: vk.QueueProxy = undefined,
 
-    descriptor_set_layout: vk.DescriptorSetLayout = .null,
-    descriptor_pool: vk.DescriptorPool = .null,
-    descriptor_sets: []vk.DescriptorSet = undefined,
+    graphics_descriptor_set_layout: vk.DescriptorSetLayout = .null,
+    graphics_descriptor_pool: vk.DescriptorPool = .null,
+    graphics_descriptor_sets: []vk.DescriptorSet = undefined,
 
     graphics_pipeline: vk.Pipeline = .null,
     graphics_pipeline_layout: vk.PipelineLayout = .null,
+
+    compute_descriptor_set_layout: vk.DescriptorSetLayout = .null,
+    compute_descriptor_pool: vk.DescriptorPool = .null,
+    compute_descriptor_sets: []vk.DescriptorSet = undefined,
+
+    compute_pipeline: vk.Pipeline = .null,
+    compute_pipeline_layout: vk.PipelineLayout = .null,
 
     graphics_command_pool: vk.CommandPool = .null,
     transfer_command_pool: vk.CommandPool = .null,
@@ -79,20 +86,37 @@ pub const GraphicsContext = struct {
         self.gpa.destroy(self.heap);
     }
 
-    pub fn allocDescriptorSets(self: *Self, count: comptime_int) !void {
-        try self.createDescriptorPool(count);
-        errdefer self.device.destroyDescriptorPool(self.descriptor_pool, null);
+    pub fn allocGraphicsDescriptorSets(self: *Self, count: comptime_int) !void {
+        try self.createGraphicsDescriptorPool(count);
+        errdefer self.device.destroyDescriptorPool(self.graphics_descriptor_pool, null);
 
-        try self.createDescriptorSets(count);
+        try self.createGraphicsDescriptorSets(count);
     }
 
-    pub fn updateDescriptorsTuple(self: *const Self, infos: anytype, count: comptime_int) void {
+    pub fn allocComputeDescriptorSets(self: *Self, count: comptime_int) !void {
+        try self.createComputeDescriptorPool(count);
+        errdefer self.device.destroyDescriptorPool(self.compute_descriptor_pool, null);
+
+        try self.createComputeDescriptorSets(count);
+    }
+
+    const SetEnum = enum {
+        graphics,
+        compute,
+    };
+
+    pub fn updateDescriptorsTuple(self: *const Self, infos: anytype, count: comptime_int, desc_set: SetEnum) void {
         var writes: [infos.len * count]vk.WriteDescriptorSet = undefined;
+
+        const sets = switch (desc_set) {
+            .graphics => self.graphics_descriptor_sets,
+            .compute => self.compute_descriptor_sets,
+        };
 
         inline for (infos, 0..) |info, j| {
             const type_info = @typeInfo(@TypeOf(info));
 
-            for (self.descriptor_sets, 0..) |set, idx| {
+            for (sets, 0..) |set, idx| {
                 var write = vk.WriteDescriptorSet{
                     .dst_set = set,
                     .dst_binding = @field(info, type_info.@"struct".field_names[0]),
@@ -244,7 +268,7 @@ pub const GraphicsContext = struct {
         var count: usize = 0;
 
         for (infos) |info| {
-            for (self.descriptor_sets, 0..) |set, idx| {
+            for (self.graphics_descriptor_sets, 0..) |set, idx| {
                 var write = vk.WriteDescriptorSet{
                     .dst_set = set,
                     .dst_binding = info.binding,
@@ -284,7 +308,7 @@ pub const GraphicsContext = struct {
         for (buffers, 0..) |buf, i| {
             self.device.updateDescriptorSets(
                 &.{vk.WriteDescriptorSet{
-                    .dst_set = self.descriptor_sets[i],
+                    .dst_set = self.graphics_descriptor_sets[i],
                     .dst_binding = binding,
                     .dst_array_element = 0,
                     .descriptor_count = 1,
@@ -314,7 +338,7 @@ pub const GraphicsContext = struct {
         for (samplers, image_views, 0..) |sampler, image_view, i| {
             self.device.updateDescriptorSets(
                 &.{vk.WriteDescriptorSet{
-                    .dst_set = self.descriptor_sets[i],
+                    .dst_set = self.graphics_descriptor_sets[i],
                     .dst_binding = binding,
                     .dst_array_element = 0,
                     .descriptor_count = 1,
@@ -366,7 +390,7 @@ pub const GraphicsContext = struct {
             .p_signal_semaphore_infos = &.{signal_semaphore_info},
         };
 
-        try self.graphics_queue.submit2(&.{submit_info}, fence);
+        try self.graphics_compute_queue.submit2(&.{submit_info}, fence);
     }
 
     pub fn obtainTransportCommand(self: *const Self) !vk.CommandBufferProxy {
@@ -384,7 +408,7 @@ pub const GraphicsContext = struct {
     pub fn submitTransportCommand(self: *const Self, command_buffer: vk.CommandBuffer) !vk.Fence {
         const submit_fence = try self.device.createFence(&vk.FenceCreateInfo{}, null);
 
-        try self.graphics_queue.submit(&.{vk.SubmitInfo{
+        try self.graphics_compute_queue.submit(&.{vk.SubmitInfo{
             .command_buffer_count = 1,
             .p_command_buffers = &.{command_buffer},
         }}, submit_fence);
@@ -579,7 +603,7 @@ pub const GraphicsContext = struct {
                 total_size + buf_block_size - (total_size % buf_block_size),
                 .{ .transfer_src = true },
                 .{ .host_visible = true, .host_coherent = true },
-                &.{self.queue_allocation.graphics_queue.family},
+                &.{self.queue_allocation.graphics_compute_queue.family},
                 self.instance,
                 self.physical_device,
                 self.device,
@@ -637,6 +661,97 @@ pub const GraphicsContext = struct {
         return .{ dest_buffers, memory };
     }
 
+    pub fn stagingBufferInitCopySameMultiple(
+        self: *Self,
+        data: anytype,
+        size: usize,
+        count: comptime_int,
+        usage: vk.BufferUsageFlags,
+        properties: vk.MemoryPropertyFlags,
+        cmd_buf: vk.CommandBufferProxy,
+    ) !struct { [count]buffer.Buffer, vk.DeviceMemory } {
+        var sizes: [count]vk.DeviceSize = @splat(size);
+
+        const total_usage = usage.merge(.{ .transfer_dst = true });
+
+        const buffer_family = try self.queue_allocation.getBufferFamily();
+
+        const memory = try buffer.Buffer.allocateMemory(
+            &sizes,
+            total_usage,
+            properties,
+            &.{buffer_family},
+            self.instance,
+            self.physical_device,
+            self.device,
+        );
+
+        var total_size: vk.DeviceSize = 0;
+        inline for (sizes) |s| {
+            total_size += s;
+        }
+
+        if (self.staging_buffer == null) {
+            const buf_block_size = 1024;
+            self.staging_buffer = try buffer.Buffer.init(
+                total_size + buf_block_size - (total_size % buf_block_size),
+                .{ .transfer_src = true },
+                .{ .host_visible = true, .host_coherent = true },
+                &.{self.queue_allocation.graphics_compute_queue.family},
+                self.instance,
+                self.physical_device,
+                self.device,
+            );
+        }
+
+        const staging_buffer = &(self.staging_buffer.?);
+
+        if (staging_buffer.size < total_size) {
+            return error.InsuffiecientMemory;
+        }
+
+        var dest_buffers: [count]buffer.Buffer = @splat(.{});
+        errdefer {
+            for (dest_buffers) |dest_buffer| {
+                if (dest_buffer.handle != .null) {
+                    dest_buffer.deinit(self.device);
+                }
+            }
+        }
+        {
+            try staging_buffer.map(0, size, self.device);
+            defer staging_buffer.unmap(self.device);
+            try staging_buffer.copyTo(data);
+        }
+
+        var offset: vk.DeviceSize = 0;
+
+        inline for (sizes, &dest_buffers) |s, *dest_buffer| {
+            dest_buffer.* = try buffer.Buffer.initAllocated(
+                size,
+                total_usage,
+                memory,
+                offset,
+                &.{buffer_family},
+                self.device,
+            );
+
+            cmd_buf.copyBuffer2(&vk.CopyBufferInfo2{
+                .src_buffer = staging_buffer.handle,
+                .dst_buffer = dest_buffer.handle,
+                .region_count = 1,
+                .p_regions = &.{vk.BufferCopy2{
+                    .src_offset = 0,
+                    .dst_offset = 0,
+                    .size = size,
+                }},
+            });
+            offset += s;
+        }
+
+        return .{ dest_buffers, memory };
+    }
+
     pub fn stagingImageInit(
         self: *Self,
         pixels: []const u8,
@@ -654,7 +769,7 @@ pub const GraphicsContext = struct {
                 pixels.len + buf_block_size - (pixels.len % buf_block_size),
                 .{ .transfer_src = true },
                 .{ .host_visible = true, .host_coherent = true },
-                &.{self.queue_allocation.graphics_queue.family},
+                &.{self.queue_allocation.graphics_compute_queue.family},
                 self.instance,
                 self.physical_device,
                 self.device,
@@ -825,13 +940,22 @@ pub const GraphicsContext = struct {
             allocator.destroy(self.device.wrapper);
         }
 
-        try self.createDescriptorSetLayout();
-        errdefer self.device.destroyDescriptorSetLayout(self.descriptor_set_layout, null);
+        try self.createGraphicsDescriptorSetLayout();
+        errdefer self.device.destroyDescriptorSetLayout(self.graphics_descriptor_set_layout, null);
 
         try self.createGraphicsPipeline();
         errdefer {
             self.device.destroyPipeline(self.graphics_pipeline, null);
             self.device.destroyPipelineLayout(self.graphics_pipeline_layout, null);
+        }
+
+        try self.createComputeDescriptorSetLayout();
+        errdefer self.device.destroyDescriptorSetLayout(self.compute_descriptor_set_layout, null);
+
+        try self.createComputePipeline();
+        errdefer {
+            self.device.destroyPipeline(self.compute_pipeline, null);
+            self.device.destroyPipelineLayout(self.compute_pipeline_layout, null);
         }
 
         try self.createCommandPools();
@@ -1081,14 +1205,14 @@ pub const GraphicsContext = struct {
         );
         self.present_queue = .init(present_queue, self.device.wrapper);
 
-        const graphics_queue = self.device.getDeviceQueue(
-            self.queue_allocation.graphics_queue.family,
-            self.queue_allocation.graphics_queue.index,
+        const graphics_compute_queue = self.device.getDeviceQueue(
+            self.queue_allocation.graphics_compute_queue.family,
+            self.queue_allocation.graphics_compute_queue.index,
         );
-        self.graphics_queue = .init(graphics_queue, self.device.wrapper);
+        self.graphics_compute_queue = .init(graphics_compute_queue, self.device.wrapper);
     }
 
-    fn createDescriptorSetLayout(self: *Self) !void {
+    fn createGraphicsDescriptorSetLayout(self: *Self) !void {
         const bindings = [_]vk.DescriptorSetLayoutBinding{ vk.DescriptorSetLayoutBinding{
             .binding = 0,
             .descriptor_type = .uniform_buffer,
@@ -1106,42 +1230,39 @@ pub const GraphicsContext = struct {
             .stage_flags = .{ .fragment = true },
         } };
 
-        self.descriptor_set_layout = try self.device.createDescriptorSetLayout(&vk.DescriptorSetLayoutCreateInfo{
+        self.graphics_descriptor_set_layout = try self.device.createDescriptorSetLayout(&vk.DescriptorSetLayoutCreateInfo{
             .binding_count = @intCast(bindings.len),
             .p_bindings = &bindings,
         }, null);
     }
 
-    fn createDescriptorPool(self: *Self, comptime count: u32) !void {
+    fn createGraphicsDescriptorPool(self: *Self, comptime count: u32) !void {
         const pool_sizes = [_]vk.DescriptorPoolSize{ vk.DescriptorPoolSize{
             .type = .uniform_buffer,
-            .descriptor_count = count,
-        }, vk.DescriptorPoolSize{
-            .type = .uniform_buffer,
-            .descriptor_count = count,
+            .descriptor_count = count * 2,
         }, vk.DescriptorPoolSize{
             .type = .combined_image_sampler,
             .descriptor_count = count,
         } };
 
-        self.descriptor_pool = try self.device.createDescriptorPool(&vk.DescriptorPoolCreateInfo{
+        self.graphics_descriptor_pool = try self.device.createDescriptorPool(&vk.DescriptorPoolCreateInfo{
             .max_sets = count,
             .pool_size_count = @intCast(pool_sizes.len),
             .p_pool_sizes = &pool_sizes,
         }, null);
     }
 
-    fn createDescriptorSets(self: *Self, comptime count: u32) !void {
-        const layouts: [count]vk.DescriptorSetLayout = @splat(self.descriptor_set_layout);
+    fn createGraphicsDescriptorSets(self: *Self, comptime count: u32) !void {
+        const layouts: [count]vk.DescriptorSetLayout = @splat(self.graphics_descriptor_set_layout);
 
-        self.descriptor_sets = try self.gpa.alloc(vk.DescriptorSet, count);
-        errdefer self.gpa.free(self.descriptor_sets);
+        self.graphics_descriptor_sets = try self.gpa.alloc(vk.DescriptorSet, count);
+        errdefer self.gpa.free(self.graphics_descriptor_sets);
 
         try self.device.allocateDescriptorSets(&vk.DescriptorSetAllocateInfo{
-            .descriptor_pool = self.descriptor_pool,
+            .descriptor_pool = self.graphics_descriptor_pool,
             .descriptor_set_count = count,
             .p_set_layouts = &layouts,
-        }, self.descriptor_sets.ptr);
+        }, self.graphics_descriptor_sets.ptr);
     }
 
     fn createGraphicsPipeline(self: *Self) !void {
@@ -1282,7 +1403,7 @@ pub const GraphicsContext = struct {
 
         self.graphics_pipeline_layout = try self.device.createPipelineLayout(&vk.PipelineLayoutCreateInfo{
             .set_layout_count = 1,
-            .p_set_layouts = &.{self.descriptor_set_layout},
+            .p_set_layouts = &.{self.graphics_descriptor_set_layout},
         }, null);
 
         const GraphicsPipelineCreateChain = struct {
@@ -1333,16 +1454,120 @@ pub const GraphicsContext = struct {
         );
     }
 
+    fn createComputeDescriptorSetLayout(self: *Self) !void {
+        const bindings = [_]vk.DescriptorSetLayoutBinding{ vk.DescriptorSetLayoutBinding{
+            .binding = 0,
+            .descriptor_type = .uniform_buffer,
+            .descriptor_count = 1,
+            .stage_flags = .{ .compute = true },
+        }, vk.DescriptorSetLayoutBinding{
+            .binding = 1,
+            .descriptor_type = .storage_buffer,
+            .descriptor_count = 1,
+            .stage_flags = .{ .compute = true },
+        }, vk.DescriptorSetLayoutBinding{
+            .binding = 2,
+            .descriptor_type = .storage_buffer,
+            .descriptor_count = 1,
+            .stage_flags = .{ .compute = true },
+        } };
+
+        self.compute_descriptor_set_layout = try self.device.createDescriptorSetLayout(&vk.DescriptorSetLayoutCreateInfo{
+            .binding_count = @intCast(bindings.len),
+            .p_bindings = &bindings,
+        }, null);
+    }
+
+    fn createComputeDescriptorPool(self: *Self, comptime count: u32) !void {
+        const pool_sizes = [_]vk.DescriptorPoolSize{ vk.DescriptorPoolSize{
+            .type = .uniform_buffer,
+            .descriptor_count = count,
+        }, vk.DescriptorPoolSize{
+            .type = .storage_buffer,
+            .descriptor_count = count * 2,
+        } };
+
+        self.compute_descriptor_pool = try self.device.createDescriptorPool(&vk.DescriptorPoolCreateInfo{
+            .max_sets = count,
+            .pool_size_count = @intCast(pool_sizes.len),
+            .p_pool_sizes = &pool_sizes,
+        }, null);
+    }
+
+    fn createComputeDescriptorSets(self: *Self, comptime count: u32) !void {
+        const layouts: [count]vk.DescriptorSetLayout = @splat(self.compute_descriptor_set_layout);
+
+        self.compute_descriptor_sets = try self.gpa.alloc(vk.DescriptorSet, count);
+        errdefer self.gpa.free(self.compute_descriptor_sets);
+
+        try self.device.allocateDescriptorSets(&vk.DescriptorSetAllocateInfo{
+            .descriptor_pool = self.compute_descriptor_pool,
+            .descriptor_set_count = count,
+            .p_set_layouts = &layouts,
+        }, self.compute_descriptor_sets.ptr);
+    }
+
+    fn createComputePipeline(self: *Self) !void {
+        const allocator = self.heap.allocator();
+        defer _ = self.heap.reset(.retain_capacity);
+
+        const shader_bytes: []align(@alignOf(u32)) const u8 =
+            if (debug) blk: {
+                const dir_path = try std.process.executableDirPathAlloc(self.io, allocator);
+                const executable_dir = try Io.Dir.openDirAbsolute(self.io, dir_path, .{ .access_sub_paths = true });
+
+                break :blk try Io.Dir.readFileAllocOptions(
+                    executable_dir,
+                    self.io,
+                    "shaders/slang.spv",
+                    allocator,
+                    .unlimited,
+                    .of(u32),
+                    null,
+                );
+            } else @alignCast(@embedFile("shader"));
+
+        const shader_module = try self.device.createShaderModule(&vk.ShaderModuleCreateInfo{
+            .code_size = shader_bytes.len,
+            .p_code = @ptrCast(shader_bytes.ptr),
+        }, null);
+        defer self.device.destroyShaderModule(shader_module, null);
+
+        const shader_stage = vk.PipelineShaderStageCreateInfo{
+            .stage = .{ .compute = true },
+            .module = shader_module,
+            .p_name = "compMain",
+        };
+
+        self.compute_pipeline_layout = try self.device.createPipelineLayout(&vk.PipelineLayoutCreateInfo{
+            .set_layout_count = 0,
+            .p_set_layouts = null,
+        }, null);
+
+        const compute_pipeline_info = vk.ComputePipelineCreateInfo{
+            .stage = shader_stage,
+            .layout = self.compute_pipeline_layout,
+            .base_pipeline_index = 0,
+        };
+
+        _ = try self.device.createComputePipelines(
+            .null,
+            &.{compute_pipeline_info},
+            null,
+            @ptrCast(&self.compute_pipeline),
+        );
+    }
+
     fn createCommandPools(self: *Self) !void {
         self.graphics_command_pool = try self.device.createCommandPool(&vk.CommandPoolCreateInfo{
             .flags = .{ .reset_command_buffer = true },
-            .queue_family_index = self.queue_allocation.graphics_queue.family,
+            .queue_family_index = self.queue_allocation.graphics_compute_queue.family,
         }, null);
         errdefer self.device.destroyCommandPool(self.graphics_command_pool, null);
 
         self.transfer_command_pool = try self.device.createCommandPool(&vk.CommandPoolCreateInfo{
             .flags = .{ .transient = true, .reset_command_buffer = true },
-            .queue_family_index = self.queue_allocation.graphics_queue.family,
+            .queue_family_index = self.queue_allocation.graphics_compute_queue.family,
         }, null);
         errdefer self.device.destroyCommandPool(self.transfer_command_pool, null);
     }
@@ -1420,7 +1645,7 @@ pub const GraphicsContext = struct {
         };
 
         present_queue: Queue,
-        graphics_queue: Queue,
+        graphics_compute_queue: Queue,
 
         fn score(self: *const QueueAllocation) u32 {
             _ = self; // autofix
@@ -1442,16 +1667,16 @@ pub const GraphicsContext = struct {
                 });
             }
 
-            const graphics_put = queues_creation_info.getOrPutAssumeCapacity(self.graphics_queue.family);
+            const graphics_put = queues_creation_info.getOrPutAssumeCapacity(self.graphics_compute_queue.family);
             if (graphics_put.found_existing) {
-                @constCast(graphics_put.value_ptr.p_queue_priorities)[self.graphics_queue.index] = 1;
+                @constCast(graphics_put.value_ptr.p_queue_priorities)[self.graphics_compute_queue.index] = 1;
             } else {
-                const priorities = try allocator.alloc(f32, self.graphics_queue.index + 1);
-                priorities[self.graphics_queue.index] = 1;
+                const priorities = try allocator.alloc(f32, self.graphics_compute_queue.index + 1);
+                priorities[self.graphics_compute_queue.index] = 1;
 
                 graphics_put.value_ptr.* = vk.DeviceQueueCreateInfo{
-                    .queue_family_index = self.graphics_queue.family,
-                    .queue_count = self.graphics_queue.index + 1,
+                    .queue_family_index = self.graphics_compute_queue.family,
+                    .queue_count = self.graphics_compute_queue.index + 1,
                     .p_queue_priorities = priorities.ptr,
                 };
             }
@@ -1460,20 +1685,20 @@ pub const GraphicsContext = struct {
         }
 
         pub fn getSwapchainFamilies(self: *const QueueAllocation, allocator: Allocator) ![]u32 {
-            const len: u2 = if (self.present_queue.family == self.graphics_queue.family) 1 else 2;
+            const len: u2 = if (self.present_queue.family == self.graphics_compute_queue.family) 1 else 2;
 
             const queue_families = try allocator.alloc(u32, len);
 
             queue_families[0] = self.present_queue.family;
             // if len = 1 then 1 % 1 = 0, if len = 2 then 1 % 2 = 1
             // so in both cases it sets the correct index to the graphics_queue family
-            queue_families[1 % len] = self.graphics_queue.family;
+            queue_families[1 % len] = self.graphics_compute_queue.family;
 
             return queue_families;
         }
 
         pub fn getBufferFamily(self: *const QueueAllocation) !u32 {
-            return self.graphics_queue.family;
+            return self.graphics_compute_queue.family;
         }
     };
 
@@ -1609,7 +1834,7 @@ pub const GraphicsContext = struct {
         const queue_families = try self.instance.getPhysicalDeviceQueueFamilyPropertiesAlloc(physical_device, allocator);
 
         var present_queue: ?QueueAllocation.Queue = null;
-        var graphics_queue: ?QueueAllocation.Queue = null;
+        var graphics_compute_queue: ?QueueAllocation.Queue = null;
 
         for (queue_families, 0..) |family, i| {
             const family_index: u32 = @intCast(i);
@@ -1621,8 +1846,8 @@ pub const GraphicsContext = struct {
                 self.surface,
             ) catch .false;
 
-            if (graphics_queue == null and family.queue_flags.graphics) {
-                graphics_queue = .{
+            if (graphics_compute_queue == null and family.queue_flags.graphics and family.queue_flags.compute) {
+                graphics_compute_queue = .{
                     .family = family_index,
                     .index = family_usage_count,
                 };
@@ -1638,10 +1863,10 @@ pub const GraphicsContext = struct {
             }
         }
 
-        if (present_queue != null and graphics_queue != null) {
+        if (present_queue != null and graphics_compute_queue != null) {
             return QueueAllocation{
                 .present_queue = present_queue.?,
-                .graphics_queue = graphics_queue.?,
+                .graphics_compute_queue = graphics_compute_queue.?,
             };
         }
 
@@ -1656,12 +1881,19 @@ pub const GraphicsContext = struct {
         self.device.destroyCommandPool(self.transfer_command_pool, null);
         self.device.destroyCommandPool(self.graphics_command_pool, null);
 
+        self.device.destroyPipeline(self.compute_pipeline, null);
+        self.device.destroyPipelineLayout(self.compute_pipeline_layout, null);
+
+        self.gpa.free(self.compute_descriptor_sets);
+        self.device.destroyDescriptorPool(self.compute_descriptor_pool, null);
+        self.device.destroyDescriptorSetLayout(self.compute_descriptor_set_layout, null);
+
         self.device.destroyPipeline(self.graphics_pipeline, null);
         self.device.destroyPipelineLayout(self.graphics_pipeline_layout, null);
 
-        self.gpa.free(self.descriptor_sets);
-        self.device.destroyDescriptorPool(self.descriptor_pool, null);
-        self.device.destroyDescriptorSetLayout(self.descriptor_set_layout, null);
+        self.gpa.free(self.graphics_descriptor_sets);
+        self.device.destroyDescriptorPool(self.graphics_descriptor_pool, null);
+        self.device.destroyDescriptorSetLayout(self.graphics_descriptor_set_layout, null);
 
         self.device.destroyDevice(null);
         self.gpa.destroy(self.device.wrapper);
@@ -1693,8 +1925,7 @@ pub const BufferInitMultipleInfo = struct {
 
 pub fn StagingBufferCopyMultipleInfo(SliceElements: type) type {
     return struct {
-        comptime type = SliceElements,
-        []SliceElements,
+        []const SliceElements,
         vk.BufferUsageFlags,
     };
 }

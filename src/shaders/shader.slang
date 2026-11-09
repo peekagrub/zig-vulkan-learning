@@ -100,3 +100,9 @@ float4 fragMain(VertexOutput input) : SV_Target
 {
     return texture.Sample(input.tex_coord);
 }
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void compMain(uint3 threadId: SV_DispatchThreadID)
+{
+}

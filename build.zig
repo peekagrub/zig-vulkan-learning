@@ -124,6 +124,8 @@ fn compileShaders(b: *std.Build, module: *std.Build.Module, embed: bool) void {
         "vertMain",
         "-entry",
         "fragMain",
+        "-entry",
+        "compMain",
         "-o",
     });
     const shader_spriv = shader_cmd.addOutputFileArg("slang.spv");
