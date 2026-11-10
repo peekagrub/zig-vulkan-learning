@@ -41,14 +41,6 @@ pub const Swapchain = struct {
     depth_format: vk.Format = .undefined,
     sample_count: vk.SampleCountFlags = .{ .@"1" = true },
 
-    helper_images: ?img.ImageBatch(2) = null,
-    depth_image: Image = .{},
-    depth_image_view: vk.ImageView = .null,
-    color_image: Image = .{},
-    color_image_view: vk.ImageView = .null,
-
-    present_complete_semaphores: []vk.Semaphore = undefined,
-
     pub fn init(
         window_extent: vk.Extent2D,
         gc: *const GraphicsContext,
@@ -100,20 +92,18 @@ pub const Swapchain = struct {
         try self.createSwapImages();
         errdefer self.deinitSwapImages();
 
-        try self.createHelperImages();
-        errdefer {
-            self.device.destroyImageView(self.depth_image_view, null);
-            if (self.helper_images) |helper_images| {
-                self.device.destroyImageView(self.color_image_view, null);
-                helper_images.deinit();
-            } else {
-                self.depth_image.deinit(self.device);
-            }
-        }
+        // try self.createHelperImages();
+        // errdefer {
+        //     self.device.destroyImageView(self.depth_image_view, null);
+        //     if (self.helper_images) |helper_images| {
+        //         self.device.destroyImageView(self.color_image_view, null);
+        //         helper_images.deinit();
+        //     } else {
+        //         self.depth_image.deinit(self.device);
+        //     }
+        // }
 
         log.debug("Swapchain has {d} images", .{self.swap_images.len});
-
-        try self.createSyncObjects();
 
         return self;
     }
@@ -126,15 +116,15 @@ pub const Swapchain = struct {
 
         try self.initRecycle(window_extent);
         try self.reuseSwapImages();
-        try self.reuseHelperImages();
+        // try self.reuseHelperImages();
     }
 
-    pub fn acquireNextImage(self: *Swapchain, frame_index: usize) !SwapImage {
+    pub fn acquireNextImage(self: *Swapchain, fence: vk.Fence) !SwapImage {
         const acquire_result = try self.device.acquireNextImage2KHR(&vk.AcquireNextImageInfoKHR{
             .swapchain = self.handle,
             .timeout = std.math.maxInt(u64),
-            .semaphore = self.present_complete_semaphores[frame_index],
-            .fence = .null,
+            .semaphore = .null,
+            .fence = fence,
             .device_mask = 1,
         });
 
@@ -160,18 +150,13 @@ pub const Swapchain = struct {
     }
 
     pub fn deinit(self: *const Self) void {
-        for (self.present_complete_semaphores) |semaphore| {
-            self.device.destroySemaphore(semaphore, null);
-        }
-        self.gpa.free(self.present_complete_semaphores);
-
-        self.device.destroyImageView(self.depth_image_view, null);
-        if (self.helper_images) |helper_images| {
-            self.device.destroyImageView(self.color_image_view, null);
-            helper_images.deinit();
-        } else {
-            self.depth_image.deinit(self.device);
-        }
+        // self.device.destroyImageView(self.depth_image_view, null);
+        // if (self.helper_images) |helper_images| {
+        //     self.device.destroyImageView(self.color_image_view, null);
+        //     helper_images.deinit();
+        // } else {
+        //     self.depth_image.deinit(self.device);
+        // }
 
         self.deinitSwapImages();
         self.heap.deinit();
@@ -217,23 +202,6 @@ pub const Swapchain = struct {
         errdefer self.device.destroySwapchainKHR(self.handle, null);
 
         self.swapchain_extent = surface_extent;
-    }
-
-    fn createSyncObjects(self: *Self) !void {
-        self.present_complete_semaphores = try self.gpa.alloc(vk.Semaphore, max_frames_in_flight);
-        errdefer self.gpa.free(self.present_complete_semaphores);
-
-        var i: usize = 0;
-        errdefer {
-            for (self.present_complete_semaphores[0..i]) |semaphore| {
-                self.device.destroySemaphore(semaphore, null);
-            }
-        }
-
-        for (self.present_complete_semaphores) |*semaphore| {
-            semaphore.* = try self.device.createSemaphore(&vk.SemaphoreCreateInfo{}, null);
-            i += 1;
-        }
     }
 
     fn deinitSwapImages(self: *const Self) void {

@@ -5,8 +5,9 @@ const vk = @import("vulkan");
 const glfw = @import("glfw.zig");
 const util = @import("util.zig");
 const mesh = @import("mesh.zig");
-const buffer = @import("buffer.zig");
 const img = @import("image.zig");
+const buffer = @import("buffer.zig");
+const particle = @import("partical.zig");
 const swapchain = @import("swapchain.zig");
 
 const debug = builtin.mode == .debug;
@@ -40,10 +41,6 @@ pub const GraphicsContext = struct {
 
     present_queue: vk.QueueProxy = undefined,
     graphics_compute_queue: vk.QueueProxy = undefined,
-
-    graphics_descriptor_set_layout: vk.DescriptorSetLayout = .null,
-    graphics_descriptor_pool: vk.DescriptorPool = .null,
-    graphics_descriptor_sets: []vk.DescriptorSet = undefined,
 
     graphics_pipeline: vk.Pipeline = .null,
     graphics_pipeline_layout: vk.PipelineLayout = .null,
@@ -86,13 +83,6 @@ pub const GraphicsContext = struct {
         self.gpa.destroy(self.heap);
     }
 
-    pub fn allocGraphicsDescriptorSets(self: *Self, count: comptime_int) !void {
-        try self.createGraphicsDescriptorPool(count);
-        errdefer self.device.destroyDescriptorPool(self.graphics_descriptor_pool, null);
-
-        try self.createGraphicsDescriptorSets(count);
-    }
-
     pub fn allocComputeDescriptorSets(self: *Self, count: comptime_int) !void {
         try self.createComputeDescriptorPool(count);
         errdefer self.device.destroyDescriptorPool(self.compute_descriptor_pool, null);
@@ -100,18 +90,10 @@ pub const GraphicsContext = struct {
         try self.createComputeDescriptorSets(count);
     }
 
-    const SetEnum = enum {
-        graphics,
-        compute,
-    };
-
-    pub fn updateDescriptorsTuple(self: *const Self, infos: anytype, count: comptime_int, desc_set: SetEnum) void {
+    pub fn updateDescriptorsTuple(self: *const Self, infos: anytype, count: comptime_int) void {
         var writes: [infos.len * count]vk.WriteDescriptorSet = undefined;
 
-        const sets = switch (desc_set) {
-            .graphics => self.graphics_descriptor_sets,
-            .compute => self.compute_descriptor_sets,
-        };
+        const sets = self.compute_descriptor_sets;
 
         inline for (infos, 0..) |info, j| {
             const type_info = @typeInfo(@TypeOf(info));
@@ -162,10 +144,10 @@ pub const GraphicsContext = struct {
 
                         switch (type_info.@"struct".field_types[2]) {
                             vk.DescriptorBufferInfo => {
-                                write.p_buffer_info = @ptrCast(&field[idx % field.len]);
+                                write.p_buffer_info = @ptrCast(&field);
                             },
                             vk.DescriptorImageInfo => {
-                                write.p_image_info = @ptrCast(&field[idx % field.len]);
+                                write.p_image_info = @ptrCast(&field);
                             },
                             else => {
                                 switch (s.field_types[0]) {
@@ -233,6 +215,12 @@ pub const GraphicsContext = struct {
                                                     vk.Sampler => {
                                                         write.p_image_info = @ptrCast(field);
                                                         @constCast(write.p_image_info)[0].image_layout = field.image_layout;
+                                                    },
+                                                    vk.DescriptorBufferInfo => {
+                                                        write.p_buffer_info = @ptrCast(&field[idx % field.len]);
+                                                    },
+                                                    vk.DescriptorImageInfo => {
+                                                        write.p_image_info = @ptrCast(&field[idx % field.len]);
                                                     },
                                                     else => |child| {
                                                         @compileError(@typeName(child));
@@ -374,23 +362,27 @@ pub const GraphicsContext = struct {
         self.gpa.free(command_buffers);
     }
 
+    pub fn submitGraphicsQueues(self: *const Self, submit_infos: []const vk.SubmitInfo2, fence: vk.Fence) !void {
+        try self.graphics_compute_queue.submit2(submit_infos, fence);
+    }
+
     pub fn submitGraphicsQueue(
         self: *const Self,
         command_buffer_info: vk.CommandBufferSubmitInfo,
-        wait_semaphore_info: vk.SemaphoreSubmitInfo,
-        signal_semaphore_info: vk.SemaphoreSubmitInfo,
+        wait_semaphore_infos: []const vk.SemaphoreSubmitInfo,
+        signal_semaphore_infos: []const vk.SemaphoreSubmitInfo,
         fence: vk.Fence,
     ) !void {
         const submit_info = vk.SubmitInfo2{
-            .wait_semaphore_info_count = 1,
-            .p_wait_semaphore_infos = &.{wait_semaphore_info},
+            .wait_semaphore_info_count = @intCast(wait_semaphore_infos.len),
+            .p_wait_semaphore_infos = wait_semaphore_infos.ptr,
             .command_buffer_info_count = 1,
             .p_command_buffer_infos = &.{command_buffer_info},
-            .signal_semaphore_info_count = 1,
-            .p_signal_semaphore_infos = &.{signal_semaphore_info},
+            .signal_semaphore_info_count = @intCast(signal_semaphore_infos.len),
+            .p_signal_semaphore_infos = signal_semaphore_infos.ptr,
         };
 
-        try self.graphics_compute_queue.submit2(&.{submit_info}, fence);
+        try self.submitGraphicsQueues(&.{submit_info}, fence);
     }
 
     pub fn obtainTransportCommand(self: *const Self) !vk.CommandBufferProxy {
@@ -432,6 +424,40 @@ pub const GraphicsContext = struct {
         self.device.freeCommandBuffers(self.transfer_command_pool, command_buffers);
     }
 
+    pub fn bufferBarriers(
+        _: *const Self,
+        command_buffer: vk.CommandBufferProxy,
+        infos: anytype,
+    ) void {
+        var barriers: [infos.len]vk.BufferMemoryBarrier2 = undefined;
+
+        var idx: u32 = 0;
+
+        inline for (infos) |info| {
+            if (info[0] != .null) {
+                @branchHint(.likely);
+                barriers[idx] = vk.BufferMemoryBarrier2{
+                    .src_stage_mask = info[1],
+                    .src_access_mask = info[2],
+                    .dst_stage_mask = info[3],
+                    .dst_access_mask = info[4],
+                    .src_queue_family_index = vk.QUEUE_FAMILY_IGNORED,
+                    .dst_queue_family_index = vk.QUEUE_FAMILY_IGNORED,
+                    .buffer = info[0],
+                    .offset = info[5],
+                    .size = info[6],
+                };
+                idx += 1;
+            }
+        }
+
+        command_buffer.pipelineBarrier2(&vk.DependencyInfo{
+            .buffer_memory_barrier_count = idx,
+            .p_buffer_memory_barriers = &barriers,
+        });
+    }
+
+    pub const imageBarriers = transitionImageLayouts;
     pub fn transitionImageLayouts(
         _: *const Self,
         command_buffer: vk.CommandBufferProxy,
@@ -472,6 +498,7 @@ pub const GraphicsContext = struct {
         });
     }
 
+    pub const imageBarrier = transitionImageLayout;
     pub fn transitionImageLayout(
         _: *const Self,
         command_buffer: vk.CommandBufferProxy,
@@ -940,9 +967,6 @@ pub const GraphicsContext = struct {
             allocator.destroy(self.device.wrapper);
         }
 
-        try self.createGraphicsDescriptorSetLayout();
-        errdefer self.device.destroyDescriptorSetLayout(self.graphics_descriptor_set_layout, null);
-
         try self.createGraphicsPipeline();
         errdefer {
             self.device.destroyPipeline(self.graphics_pipeline, null);
@@ -1163,8 +1187,7 @@ pub const GraphicsContext = struct {
             vk.PhysicalDeviceVulkan13Features,
             vk.PhysicalDevicePresentModeFifoLatestReadyFeaturesKHR,
             vk.PhysicalDeviceExtendedDynamicStateFeaturesEXT,
-            vk.PhysicalDeviceDynamicRenderingLocalReadFeatures,
-            vk.PhysicalDeviceInheritedViewportScissorFeaturesNV,
+            vk.PhysicalDeviceTimelineSemaphoreFeatures,
         };
 
         var device_creation_chain: DeviceCreationChain = .{ .{
@@ -1184,9 +1207,7 @@ pub const GraphicsContext = struct {
         }, .{
             .extended_dynamic_state = .true,
         }, .{
-            .dynamic_rendering_local_read = .true,
-        }, .{
-            .inherited_viewport_scissor_2d = .true,
+            .timeline_semaphore = .true,
         } };
         util.chain_tuple(&device_creation_chain);
 
@@ -1210,59 +1231,6 @@ pub const GraphicsContext = struct {
             self.queue_allocation.graphics_compute_queue.index,
         );
         self.graphics_compute_queue = .init(graphics_compute_queue, self.device.wrapper);
-    }
-
-    fn createGraphicsDescriptorSetLayout(self: *Self) !void {
-        const bindings = [_]vk.DescriptorSetLayoutBinding{ vk.DescriptorSetLayoutBinding{
-            .binding = 0,
-            .descriptor_type = .uniform_buffer,
-            .descriptor_count = 1,
-            .stage_flags = .{ .vertex = true },
-        }, vk.DescriptorSetLayoutBinding{
-            .binding = 1,
-            .descriptor_type = .uniform_buffer,
-            .descriptor_count = 1,
-            .stage_flags = .{ .vertex = true },
-        }, vk.DescriptorSetLayoutBinding{
-            .binding = 2,
-            .descriptor_type = .combined_image_sampler,
-            .descriptor_count = 1,
-            .stage_flags = .{ .fragment = true },
-        } };
-
-        self.graphics_descriptor_set_layout = try self.device.createDescriptorSetLayout(&vk.DescriptorSetLayoutCreateInfo{
-            .binding_count = @intCast(bindings.len),
-            .p_bindings = &bindings,
-        }, null);
-    }
-
-    fn createGraphicsDescriptorPool(self: *Self, comptime count: u32) !void {
-        const pool_sizes = [_]vk.DescriptorPoolSize{ vk.DescriptorPoolSize{
-            .type = .uniform_buffer,
-            .descriptor_count = count * 2,
-        }, vk.DescriptorPoolSize{
-            .type = .combined_image_sampler,
-            .descriptor_count = count,
-        } };
-
-        self.graphics_descriptor_pool = try self.device.createDescriptorPool(&vk.DescriptorPoolCreateInfo{
-            .max_sets = count,
-            .pool_size_count = @intCast(pool_sizes.len),
-            .p_pool_sizes = &pool_sizes,
-        }, null);
-    }
-
-    fn createGraphicsDescriptorSets(self: *Self, comptime count: u32) !void {
-        const layouts: [count]vk.DescriptorSetLayout = @splat(self.graphics_descriptor_set_layout);
-
-        self.graphics_descriptor_sets = try self.gpa.alloc(vk.DescriptorSet, count);
-        errdefer self.gpa.free(self.graphics_descriptor_sets);
-
-        try self.device.allocateDescriptorSets(&vk.DescriptorSetAllocateInfo{
-            .descriptor_pool = self.graphics_descriptor_pool,
-            .descriptor_set_count = count,
-            .p_set_layouts = &layouts,
-        }, self.graphics_descriptor_sets.ptr);
     }
 
     fn createGraphicsPipeline(self: *Self) !void {
@@ -1302,10 +1270,9 @@ pub const GraphicsContext = struct {
         } };
 
         const bindings = [_]vk.VertexInputBindingDescription{
-            mesh.Vertex.binding_description,
-            mesh.Instance.binding_description,
+            particle.Particle.binding_description,
         };
-        const attributes = mesh.Vertex.attribute_description ++ mesh.Instance.attribute_description;
+        const attributes = particle.Particle.attribute_description;
 
         const vertex_input_state = vk.PipelineVertexInputStateCreateInfo{
             .vertex_binding_description_count = bindings.len,
@@ -1315,7 +1282,7 @@ pub const GraphicsContext = struct {
         };
 
         const input_assembly_state = vk.PipelineInputAssemblyStateCreateInfo{
-            .topology = .triangle_list,
+            .topology = .point_list,
             .primitive_restart_enable = .false,
         };
 
@@ -1338,7 +1305,7 @@ pub const GraphicsContext = struct {
         };
 
         const multisampling_state = vk.PipelineMultisampleStateCreateInfo{
-            .rasterization_samples = findSampleCount(self.instance, self.physical_device),
+            .rasterization_samples = .{ .@"1" = true },
             .sample_shading_enable = .false,
             .min_sample_shading = 0,
             .p_sample_mask = null,
@@ -1374,12 +1341,12 @@ pub const GraphicsContext = struct {
             .max_depth_bounds = 0,
         };
 
-        const color_attachments: []const vk.PipelineColorBlendAttachmentState = &.{.{
-            .blend_enable = .false,
-            .src_color_blend_factor = .zero,
-            .dst_color_blend_factor = .zero,
+        const color_attachments: []const vk.PipelineColorBlendAttachmentState = &.{vk.PipelineColorBlendAttachmentState{
+            .blend_enable = .true,
+            .src_color_blend_factor = .src_alpha,
+            .dst_color_blend_factor = .one_minus_src_alpha,
             .color_blend_op = .add,
-            .src_alpha_blend_factor = .zero,
+            .src_alpha_blend_factor = .one_minus_src_alpha,
             .dst_alpha_blend_factor = .zero,
             .alpha_blend_op = .add,
             .color_write_mask = .{ .r = true, .g = true, .b = true, .a = true },
@@ -1401,10 +1368,7 @@ pub const GraphicsContext = struct {
             .p_dynamic_states = dynamic_states.ptr,
         };
 
-        self.graphics_pipeline_layout = try self.device.createPipelineLayout(&vk.PipelineLayoutCreateInfo{
-            .set_layout_count = 1,
-            .p_set_layouts = &.{self.graphics_descriptor_set_layout},
-        }, null);
+        self.graphics_pipeline_layout = try self.device.createPipelineLayout(&vk.PipelineLayoutCreateInfo{}, null);
 
         const GraphicsPipelineCreateChain = struct {
             vk.GraphicsPipelineCreateInfo,
@@ -1417,8 +1381,6 @@ pub const GraphicsContext = struct {
             self.surface,
             allocator,
         );
-
-        const depth_format = try findDepthFormat(self.instance, self.physical_device);
 
         var graphics_pipeline_create_info = GraphicsPipelineCreateChain{
             vk.GraphicsPipelineCreateInfo{
@@ -1440,7 +1402,7 @@ pub const GraphicsContext = struct {
                 .view_mask = 0,
                 .color_attachment_count = 1,
                 .p_color_attachment_formats = &.{surface_format.format},
-                .depth_attachment_format = depth_format,
+                .depth_attachment_format = .undefined,
                 .stencil_attachment_format = .undefined,
             },
         };
@@ -1540,8 +1502,8 @@ pub const GraphicsContext = struct {
         };
 
         self.compute_pipeline_layout = try self.device.createPipelineLayout(&vk.PipelineLayoutCreateInfo{
-            .set_layout_count = 0,
-            .p_set_layouts = null,
+            .set_layout_count = 1,
+            .p_set_layouts = &.{self.compute_descriptor_set_layout},
         }, null);
 
         const compute_pipeline_info = vk.ComputePipelineCreateInfo{
@@ -1726,14 +1688,13 @@ pub const GraphicsContext = struct {
             vk.PhysicalDeviceVulkan13Features,
             vk.PhysicalDevicePresentModeFifoLatestReadyFeaturesKHR,
             vk.PhysicalDeviceExtendedDynamicStateFeaturesEXT,
-            vk.PhysicalDeviceDynamicRenderingLocalReadFeatures,
-            vk.PhysicalDeviceInheritedViewportScissorFeaturesNV,
+            vk.PhysicalDeviceTimelineSemaphoreFeatures,
         };
 
         var feature_chain = PhysicalDeviceFeatureChain{
             .{ .features = undefined }, .{},
             .{},                        .{},
-            .{},                        .{},
+            .{},
         };
         util.chain_tuple(&feature_chain);
 
@@ -1743,8 +1704,7 @@ pub const GraphicsContext = struct {
         const vulkan_13, 
         const present_mode,
         const dynamic_state,
-        const local_read,
-        const inherited_viewport =
+        const timeline_semaphore =
             feature_chain;
         // zig fmt: on
 
@@ -1752,8 +1712,7 @@ pub const GraphicsContext = struct {
             vulkan_13.dynamic_rendering == .true and
             vulkan_13.synchronization_2 == .true and
             dynamic_state.extended_dynamic_state == .true and
-            local_read.dynamic_rendering_local_read == .true and
-            inherited_viewport.inherited_viewport_scissor_2d == .true;
+            timeline_semaphore.timeline_semaphore == .true;
         if (!supports_required_features) {
             log.debug("Does not support required features", .{});
             return error.DeviceFeaturesNotSupported;
@@ -1890,10 +1849,6 @@ pub const GraphicsContext = struct {
 
         self.device.destroyPipeline(self.graphics_pipeline, null);
         self.device.destroyPipelineLayout(self.graphics_pipeline_layout, null);
-
-        self.gpa.free(self.graphics_descriptor_sets);
-        self.device.destroyDescriptorPool(self.graphics_descriptor_pool, null);
-        self.device.destroyDescriptorSetLayout(self.graphics_descriptor_set_layout, null);
 
         self.device.destroyDevice(null);
         self.gpa.destroy(self.device.wrapper);

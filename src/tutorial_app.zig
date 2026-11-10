@@ -50,28 +50,20 @@ pub const TutorialApp = struct {
     sc: Swapchain,
 
     frame_index: u64 = 0,
-    draw_fences: []vk.Fence,
+    acquire_fences: []vk.Fence,
 
-    primary_cmd_bufs: []vk.CommandBuffer,
-    secondary_cmd_bufs: []vk.CommandBuffer,
-    cmd_buf_proxies: []vk.CommandBufferProxy,
+    timeline_value: u64 = 0,
+    timeline_semaphore: vk.Semaphore,
 
-    texture: img.Image,
-    texture_view: vk.ImageView,
-    sampler: vk.Sampler,
+    graphics_cmd_bufs: []vk.CommandBuffer,
+    graphics_cmd_buf_proxies: []vk.CommandBufferProxy,
 
-    instance_count: u32,
-    index_count: u32,
-
-    data_memory: vk.DeviceMemory,
-    vertex_buffer: vk.Buffer,
-    instance_buffer: vk.Buffer,
-    index_buffer: vk.Buffer,
+    compute_cmd_bufs: []vk.CommandBuffer,
+    compute_cmd_buf_proxies: []vk.CommandBufferProxy,
 
     uniform_memory: vk.DeviceMemory,
     uniform_offsets: []vk.DeviceSize,
-    projection_offsets: []vk.DeviceSize,
-    time_offsets: []vk.DeviceSize,
+    delta_time_offsets: []vk.DeviceSize,
     uniform_buffers: []vk.Buffer,
 
     shader_storage_memory: vk.DeviceMemory,
@@ -107,22 +99,17 @@ pub const TutorialApp = struct {
         self.gpa.free(self.uniform_offsets);
         self.gc.device.freeMemory(self.uniform_memory, null);
 
-        self.gc.device.destroyBuffer(self.vertex_buffer, null);
-        self.gc.device.destroyBuffer(self.instance_buffer, null);
-        self.gc.device.destroyBuffer(self.index_buffer, null);
+        self.gc.device.destroySemaphore(self.timeline_semaphore, null);
+        for (self.acquire_fences) |fence| {
+            self.gc.device.destroyFence(fence, null);
+        }
+        self.gpa.free(self.acquire_fences);
 
-        self.gc.device.destroySampler(self.sampler, null);
-        self.gc.device.destroyImageView(self.texture_view, null);
-        self.texture.deinit(self.gc.device);
+        self.gc.freeGraphicsCommandBuffers(self.compute_cmd_bufs);
+        self.gpa.free(self.compute_cmd_buf_proxies);
 
-        self.gc.device.freeMemory(self.data_memory, null);
-
-        self.deinitFences();
-        self.gpa.free(self.draw_fences);
-
-        self.gc.freeGraphicsCommandBuffers(self.primary_cmd_bufs);
-        self.gc.freeGraphicsCommandBuffers(self.secondary_cmd_bufs);
-        self.gpa.free(self.cmd_buf_proxies);
+        self.gc.freeGraphicsCommandBuffers(self.graphics_cmd_bufs);
+        self.gpa.free(self.graphics_cmd_buf_proxies);
 
         self.sc.deinit();
         self.gc.deinit();
@@ -154,20 +141,6 @@ pub const TutorialApp = struct {
         var gc = try GraphicsContext.init(window, gpa, heap.allocator(), io);
         errdefer gc.deinit();
 
-        const texture, const texture_view, const sampler, const tex_cmd_buf, const tex_fence =
-            try createTextureResources(&gc);
-
-        const instances = try createInstanceData(own_heap.allocator(), io);
-        const vertices, const indices = try loadModelData(own_heap.allocator(), io);
-
-        // zig fmt: off
-        const data_buffers, 
-        const data_memory, 
-        const buf_cmd_buf, 
-        const buf_fence = 
-        // zig fmt: on
-            try createDataBuffers(&gc, vertices, instances, indices);
-
         const particles = try createShaderStorageData(getFramebufferExtent(window), own_heap.allocator(), io);
 
         // zig fmt: off
@@ -178,6 +151,9 @@ pub const TutorialApp = struct {
         // zig fmt: on
             try createShaderStorageBuffers(&gc, particles, gpa);
 
+        const uniform_buffers, const uniform_memory, const uniform_offsets =
+            try createUniformBuffers(&gc, gpa);
+
         var sc = try Swapchain.init(
             getFramebufferExtent(window),
             &gc,
@@ -186,55 +162,56 @@ pub const TutorialApp = struct {
         );
         errdefer sc.deinit();
 
-        const uniform_buffers, const uniform_memory, const uniform_offsets =
-            try createUniformBuffers(&gc, sc.swapchain_extent, gpa);
-
-        try gc.allocGraphicsDescriptorSets(max_frames_in_flight);
         try gc.allocComputeDescriptorSets(max_frames_in_flight);
 
-        var buf_infos: [max_frames_in_flight * 2]vk.DescriptorBufferInfo = undefined;
-        for (uniform_buffers, &buf_infos) |buf, *buf_info| {
-            buf_info.* = .{ .buffer = buf, .offset = 0, .range = vk.WHOLE_SIZE };
-        }
+        const uniform_desc_info: []const vk.DescriptorBufferInfo = &.{ vk.DescriptorBufferInfo{
+            .buffer = uniform_buffers[0],
+            .offset = 0,
+            .range = vk.WHOLE_SIZE,
+        }, .{
+            .buffer = uniform_buffers[1],
+            .offset = 0,
+            .range = vk.WHOLE_SIZE,
+        } };
 
-        log.debug("Image info: {any}", .{.{
-            .sampler = sampler,
-            .image_view = texture_view,
-            .image_layout = .shader_read_only_optimal,
-        }});
+        const storage_desc_info: []const vk.DescriptorBufferInfo = &.{
+            vk.DescriptorBufferInfo{
+                .buffer = shader_storage_buffers[0], // read
+                .offset = 0,
+                .range = vk.WHOLE_SIZE,
+            },
+            .{
+                .buffer = shader_storage_buffers[1], // read
+                .offset = 0,
+                .range = vk.WHOLE_SIZE,
+            },
+            .{
+                .buffer = shader_storage_buffers[1], // write
+                .offset = 0,
+                .range = vk.WHOLE_SIZE,
+            },
+            .{
+                .buffer = shader_storage_buffers[0], // write
+                .offset = 0,
+                .range = vk.WHOLE_SIZE,
+            },
+        };
 
         gc.updateDescriptorsTuple(.{
-            .{ 0, .uniform_buffer, buf_infos },
-            .{ 1, .uniform_buffer, buf_infos[max_frames_in_flight..] },
-            .{ 2, .combined_image_sampler, .{
-                .sampler = sampler,
-                .image_view = texture_view,
-                .image_layout = .shader_read_only_optimal,
-            } },
-        }, max_frames_in_flight, .graphics);
+            .{ 0, .uniform_buffer, uniform_desc_info },
+            .{ 1, .storage_buffer, storage_desc_info[0..max_frames_in_flight] },
+            .{ 2, .storage_buffer, storage_desc_info[max_frames_in_flight..] },
+        }, max_frames_in_flight);
 
-        const primary_cmd_bufs, const secondary_cmd_bufs, const cmd_proxies =
+        const graphics_cmd_bufs, const graphics_cmd_proxies =
             try allocCommandBuffers(&gc, gc.device.wrapper, gpa);
-        const secondary_cmd_proxies = cmd_proxies[max_frames_in_flight..];
 
-        try recordSecondaryCommandBuffer(
-            secondary_cmd_proxies,
-            data_buffers[0],
-            data_buffers[1],
-            data_buffers[2],
-            @intCast(indices.len),
-            @intCast(instances.len),
-            gc.graphics_pipeline,
-            gc.graphics_pipeline_layout,
-            sc.surface_format.format,
-            sc.depth_format,
-            sc.sample_count,
-            gc.graphics_descriptor_sets,
-        );
+        const compute_cmd_bufs, const compute_cmd_proxies =
+            try allocCommandBuffers(&gc, gc.device.wrapper, gpa);
 
-        const draw_fences = try allocDrawFences(&gc.device, gpa);
+        const acquire_fences, const semaphore = try createSyncObjects(&gc.device, gpa);
 
-        try gc.releaseTransportCommands(&.{ tex_cmd_buf, buf_cmd_buf, ssb_cmd_buf }, &.{ tex_fence, buf_fence, ssb_fence });
+        try gc.releaseTransportCommands(&.{ssb_cmd_buf}, &.{ssb_fence});
 
         return Self{
             .io = io,
@@ -243,23 +220,15 @@ pub const TutorialApp = struct {
             .window = window,
             .gc = gc,
             .sc = sc,
-            .draw_fences = draw_fences,
-            .primary_cmd_bufs = primary_cmd_bufs,
-            .secondary_cmd_bufs = secondary_cmd_bufs,
-            .cmd_buf_proxies = cmd_proxies,
-            .instance_count = @intCast(instances.len),
-            .index_count = @intCast(indices.len),
-            .texture = texture,
-            .texture_view = texture_view,
-            .sampler = sampler,
-            .data_memory = data_memory,
-            .vertex_buffer = data_buffers[0],
-            .instance_buffer = data_buffers[1],
-            .index_buffer = data_buffers[2],
+            .acquire_fences = acquire_fences,
+            .timeline_semaphore = semaphore,
+            .graphics_cmd_bufs = graphics_cmd_bufs,
+            .graphics_cmd_buf_proxies = graphics_cmd_proxies,
+            .compute_cmd_bufs = compute_cmd_bufs,
+            .compute_cmd_buf_proxies = compute_cmd_proxies,
             .uniform_memory = uniform_memory,
             .uniform_offsets = uniform_offsets,
-            .projection_offsets = uniform_offsets[0..max_frames_in_flight],
-            .time_offsets = uniform_offsets[max_frames_in_flight..],
+            .delta_time_offsets = uniform_offsets,
             .uniform_buffers = uniform_buffers,
             .shader_storage_memory = shader_storage_memory,
             .shader_storage_buffers = shader_storage_buffers,
@@ -291,25 +260,18 @@ pub const TutorialApp = struct {
         gc: *const GraphicsContext,
         wrapper: *const vk.CommandBufferProxy.Wrapper,
         allocator: Allocator,
-    ) !struct { []vk.CommandBuffer, []vk.CommandBuffer, []vk.CommandBufferProxy } {
+    ) !struct { []vk.CommandBuffer, []vk.CommandBufferProxy } {
         const primary_handles = try gc.allocGraphicsCommandBuffers(max_frames_in_flight, .primary);
         errdefer gc.freeGraphicsCommandBuffers(primary_handles);
 
-        const secondary_handles = try gc.allocGraphicsCommandBuffers(max_frames_in_flight, .secondary);
-        errdefer gc.freeGraphicsCommandBuffers(secondary_handles);
-
-        const proxies = try allocator.alloc(vk.CommandBufferProxy, max_frames_in_flight * 2);
+        const proxies = try allocator.alloc(vk.CommandBufferProxy, max_frames_in_flight);
         errdefer allocator.free(proxies);
 
-        for (proxies[0..max_frames_in_flight], primary_handles) |*proxy, handle| {
+        for (proxies, primary_handles) |*proxy, handle| {
             proxy.* = .init(handle, wrapper);
         }
 
-        for (proxies[max_frames_in_flight..], secondary_handles) |*proxy, handle| {
-            proxy.* = .init(handle, wrapper);
-        }
-
-        return .{ primary_handles, secondary_handles, proxies };
+        return .{ primary_handles, proxies };
     }
 
     fn createInstanceData(allocator: Allocator, io: Io) ![]Instance {
@@ -340,29 +302,28 @@ pub const TutorialApp = struct {
     }
 
     fn createShaderStorageData(window_extent: vk.Extent2D, allocator: Allocator, io: Io) ![]Particle {
+        _ = io; // autofix
         const particles = try allocator.alloc(Particle, particle_count);
         errdefer allocator.free(particles);
 
-        var buf: [64 / 8]u8 = undefined;
-        io.random(&buf);
-
-        const seed: *align(1) u64 = @ptrCast(@alignCast(&buf));
-
-        var random_gen = std.Random.DefaultPrng.init(seed.*);
+        var random_gen = std.Random.DefaultPrng.init(0);
         const random = random_gen.random();
 
         const width: f32 = @floatFromInt(window_extent.width);
         const height: f32 = @floatFromInt(window_extent.height);
 
+        log.debug("window: {}", .{window_extent});
+        log.debug("width: {d}, height: {d}", .{ width, height });
+
         for (particles) |*particle| {
-            const r = 0.25 * @sqrt(random.float(f32));
+            const r = 0.25 * std.math.sqrt(random.float(f32));
             const theta = random.float(f32) * 2 * std.math.pi;
             const x = r * @cos(theta) * height / width;
             const y = r * @sin(theta);
             particle.* = .{
                 .position = .new(x, y),
-                .color = .new(random.float(f32), random.float(f32), random.float(f32), 1),
                 .velocity = glm.vec2(x, y).normalize().scale(0.00025),
+                .color = .new(random.float(f32), random.float(f32), random.float(f32), 1),
             };
         }
 
@@ -430,72 +391,26 @@ pub const TutorialApp = struct {
         return .{ vertices.items, indices.items };
     }
 
-    fn createDataBuffers(
-        gc: *GraphicsContext,
-        vertices: []Vertex,
-        instances: []Instance,
-        indices: []Index,
-    ) !struct { [3]vk.Buffer, vk.DeviceMemory, vk.CommandBuffer, vk.Fence } {
-        const copy_cmd_buf = try gc.obtainTransportCommand();
-
-        try copy_cmd_buf.beginCommandBuffer(&vk.CommandBufferBeginInfo{ .flags = .{
-            .one_time_submit = true,
-        } });
-
-        const vertices_size = @sizeOf(Vertex) * vertices.len;
-        const indices_size = @sizeOf(Index) * indices.len;
-
-        log.debug("creating vertex buffer of size 0x{x} for {} vertices", .{ vertices_size, vertices.len });
-        log.debug("creating index buffer of size 0x{x} for {} indices", .{ indices_size, indices.len });
-
-        const buffers, const data_memory = try gc.stagingBufferInitCopyMultiple(.{
-            .{ vertices, vk.BufferUsageFlags{ .vertex_buffer = true } },
-            .{ instances, vk.BufferUsageFlags{ .vertex_buffer = true } },
-            .{ indices, vk.BufferUsageFlags{ .index_buffer = true } },
-        }, .{ .device_local = true }, copy_cmd_buf);
-
-        try copy_cmd_buf.endCommandBuffer();
-        const fence = try gc.submitTransportCommand(copy_cmd_buf.handle);
-
-        var data_buffers: [3]vk.Buffer = @splat(.null);
-
-        for (&data_buffers, buffers) |*data_buf, buf| {
-            data_buf.* = buf.handle;
-        }
-
-        return .{
-            data_buffers,
-            data_memory,
-            copy_cmd_buf.handle,
-            fence,
-        };
-    }
-
     fn createUniformBuffers(
         gc: *GraphicsContext,
-        swapchain_extent: vk.Extent2D,
         allocator: Allocator,
     ) !struct {
         []vk.Buffer,
         vk.DeviceMemory,
         []vk.DeviceSize,
     } {
-        const uniform_buffers = try allocator.alloc(vk.Buffer, max_frames_in_flight * 2);
+        const uniform_buffers = try allocator.alloc(vk.Buffer, max_frames_in_flight);
         errdefer allocator.free(uniform_buffers);
 
-        const address_offsets = try allocator.alloc(vk.DeviceSize, max_frames_in_flight * 2);
+        const address_offsets = try allocator.alloc(vk.DeviceSize, max_frames_in_flight);
         errdefer allocator.free(address_offsets);
 
-        const tuple_fields: [max_frames_in_flight * 2]type = @splat(BufferInitMultipleInfo);
+        const tuple_fields: [max_frames_in_flight]type = @splat(BufferInitMultipleInfo);
         const Infos = @Tuple(&tuple_fields);
 
         comptime var infos: Infos = undefined;
-        inline for (&infos, 0..) |*field, i| {
-            if (i < max_frames_in_flight) {
-                field.* = .{ @sizeOf(ub.ProjectionMatrices), vk.BufferUsageFlags{ .uniform_buffer = true } };
-            } else {
-                field.* = .{ @sizeOf(ub.Time), vk.BufferUsageFlags{ .uniform_buffer = true } };
-            }
+        inline for (&infos) |*field| {
+            field.* = .{ @sizeOf(ub.Time), vk.BufferUsageFlags{ .uniform_buffer = true } };
         }
 
         const aligned_sizes, const buffers, const uniform_memory = try gc.bufferInitMultiple(
@@ -520,14 +435,7 @@ pub const TutorialApp = struct {
             .size = vk.WHOLE_SIZE,
         })));
 
-        for (address_offsets[0..max_frames_in_flight]) |offset| {
-            const projection_matrices: *ub.ProjectionMatrices = @ptrCast(@alignCast(
-                data + offset,
-            ));
-            projection_matrices.update(swapchain_extent);
-        }
-
-        for (address_offsets[max_frames_in_flight..]) |offset| {
+        for (address_offsets[0..]) |offset| {
             const time: *ub.Time = @ptrCast(@alignCast(data + offset));
             time.* = 0;
         }
@@ -728,78 +636,64 @@ pub const TutorialApp = struct {
         };
     }
 
-    fn allocDrawFences(device: *const vk.DeviceProxy, allocator: Allocator) ![]vk.Fence {
-        const fences = try allocator.alloc(vk.Fence, max_frames_in_flight);
-        errdefer allocator.free(fences);
+    fn createSyncObjects(device: *const vk.DeviceProxy, allocator: Allocator) !struct { []vk.Fence, vk.Semaphore } {
+        const semaphore_type = vk.SemaphoreTypeCreateInfo{ .semaphore_type = .timeline, .initial_value = 0 };
+        const semaphore = try device.createSemaphore(&vk.SemaphoreCreateInfo{ .p_next = &semaphore_type }, null);
+        errdefer device.destroySemaphore(semaphore, null);
+
+        const acquire_fences = try allocator.alloc(vk.Fence, max_frames_in_flight);
+        errdefer allocator.free(acquire_fences);
 
         var i: usize = 0;
         errdefer {
-            for (fences[0..i]) |fence| {
+            for (acquire_fences[0..i]) |fence| {
                 device.destroyFence(fence, null);
             }
         }
 
-        for (fences) |*fence| {
-            fence.* = try device.createFence(&vk.FenceCreateInfo{ .flags = .{ .signaled = true } }, null);
+        for (acquire_fences) |*fence| {
+            fence.* = try device.createFence(&vk.FenceCreateInfo{}, null);
             i += 1;
         }
 
-        return fences;
+        return .{ acquire_fences, semaphore };
     }
 
     fn runInner(self: *Self) !void {
         log.debug("Beginning rendering", .{});
 
-        const start_time = Io.Clock.Timestamp.now(self.io, .real);
+        glfw.pollEvents();
+
+        var last_time = Io.Clock.now(.real, self.io);
+        var last_frame_time = last_time.untilNow(self.io, .real);
 
         while (!self.window.shouldClose()) {
             @branchHint(.likely);
 
-            _ = self.heap.reset(.retain_capacity);
-            glfw.pollEvents();
+            defer {
+                glfw.pollEvents();
+                _ = self.heap.reset(.retain_capacity);
+                const current_time = Io.Clock.now(.real, self.io);
+                last_frame_time = last_time.durationTo(current_time);
+                last_time = current_time;
+            }
 
-            const time = start_time.untilNow(self.io);
-            const time_seconds: f32 = @as(f32, @floatFromInt(time.raw.toNanoseconds())) / std.time.ns_per_s;
+            const time_seconds: f32 = @as(f32, @floatFromInt(last_frame_time.nanoseconds)) / std.time.ns_per_s * 1000;
 
             const index = self.frame_index % max_frames_in_flight;
 
-            _ = try self.gc.device.waitForFences(
-                &.{self.draw_fences[index]},
-                .true,
-                std.math.maxInt(u64),
-            );
+            try self.updateDeltaTime(time_seconds, index);
 
-            const image = self.sc.acquireNextImage(index) catch |err| {
-                if (err == error.OutOfDateKHR) {
-                    try self.sc.recreate(getFramebufferExtent(self.window), self.gc.present_queue);
-
-                    try self.updateProjectionBuffers();
-                    continue;
-                } else return err;
-            };
-
-            defer self.frame_index += 1;
-
-            try self.gc.device.resetFences(&.{self.draw_fences[index]});
-            try self.drawFrame(image, index);
-
-            try self.updateTime(time_seconds, index);
-
-            try self.submitFrame(image.render_semaphore, index);
-
-            const present_state = try self.sc.present(self.gc.present_queue);
-            if (present_state == .suboptimal) {
+            if (try self.drawFrame(index)) {
                 try self.sc.recreate(getFramebufferExtent(self.window), self.gc.present_queue);
-
-                try self.updateProjectionBuffers();
             }
         }
     }
 
-    fn updateTime(self: *Self, time_seconds: f32, index: u64) !void {
+    fn updateDeltaTime(self: *Self, time_seconds: f32, index: u64) !void {
         const data = try self.gc.device.mapMemory(
             self.uniform_memory,
-            self.time_offsets[index],
+            self.delta_time_offsets[index],
             @sizeOf(ub.Time),
             .{},
         );
@@ -810,113 +704,129 @@ pub const TutorialApp = struct {
         self.gc.device.unmapMemory(self.uniform_memory);
     }
 
-    fn updateProjectionBuffers(self: *Self) !void {
-        const data = try self.gc.device.mapMemory(
-            self.uniform_memory,
-            self.projection_offsets[0],
-            self.projection_offsets[self.projection_offsets.len - 1] + @sizeOf(ub.ProjectionMatrices),
-            .{},
+    fn drawFrame(self: *Self, index: u64) !bool {
+        defer _ = self.heap.reset(.retain_capacity);
+
+        const image = self.sc.acquireNextImage(self.acquire_fences[index]) catch |err| {
+            if (err == error.OutOfDateKHR) {
+                return true;
+            } else return err;
+        };
+
+        _ = try self.gc.device.waitForFences(
+            &.{self.acquire_fences[index]},
+            .true,
+            std.math.maxInt(u64),
         );
+        try self.gc.device.resetFences(&.{self.acquire_fences[index]});
 
-        const bytes: [*]u8 = @ptrCast(@alignCast(data));
+        const wait_info = vk.SemaphoreWaitInfo{
+            .semaphore_count = 1,
+            .p_semaphores = &.{self.timeline_semaphore},
+            .p_values = &.{self.timeline_value},
+        };
+        _ = try self.gc.device.waitSemaphores(&wait_info, std.math.maxInt(u64));
 
-        for (self.projection_offsets) |offset| {
-            const projection_matrices: *ub.ProjectionMatrices = @ptrCast(@alignCast(
-                bytes + offset - self.projection_offsets[0],
-            ));
-            projection_matrices.update(self.sc.swapchain_extent);
+        const compute_wait_value = self.timeline_value;
+        self.timeline_value += 1;
+        const compute_signal_value = self.timeline_value;
+        const graphics_wait_value = compute_signal_value;
+        self.timeline_value += 1;
+        const graphics_signal_value = self.timeline_value;
+
+        defer self.frame_index += 1;
+
+        try self.recordComputeCommandBuffer(index);
+        try self.recordGraphicsCommandBuffer(image, index);
+
+        try self.submitCommandBuffers(&.{ self.compute_cmd_bufs[index], self.graphics_cmd_bufs[index] }, &.{
+            &.{.{ self.timeline_semaphore, compute_wait_value }},
+            &.{.{ self.timeline_semaphore, graphics_wait_value }},
+        }, &.{
+            &.{.{ self.timeline_semaphore, compute_signal_value }},
+            &.{ .{ self.timeline_semaphore, graphics_signal_value }, .{ image.render_semaphore, 1 } },
+        }, .null, self.heap.allocator());
+
+        const present_state = try self.sc.present(self.gc.present_queue);
+        if (present_state == .suboptimal) {
+            return true;
         }
 
-        self.gc.device.unmapMemory(self.uniform_memory);
+        return false;
     }
 
-    fn drawFrame(self: *Self, image: swapchain.SwapImage, index: u64) !void {
-        const cmd_proxy = self.cmd_buf_proxies[index];
+    fn recordComputeCommandBuffer(self: *const Self, index: u64) !void {
+        const cmd_proxy = self.compute_cmd_buf_proxies[index];
         try cmd_proxy.beginCommandBuffer(&vk.CommandBufferBeginInfo{
             .flags = .{ .one_time_submit = true },
         });
 
-        var transition_infos: [3]LayoutTransitionInfo = [_]LayoutTransitionInfo{
-            LayoutTransitionInfo{
-                image.handle,
-                .undefined,
-                .color_attachment_optimal,
-                .{ .color_attachment_output = true },
-                .{},
-                .{ .color_attachment_output = true },
-                .{ .color_attachment_write = true },
-                .{ .color = true },
-                1,
-                0,
-            },
-            LayoutTransitionInfo{
-                self.sc.depth_image.handle,
-                .undefined,
-                .depth_attachment_optimal,
-                .{ .early_fragment_tests = true, .late_fragment_tests = true },
-                .{ .depth_stencil_attachment_write = true },
-                .{ .early_fragment_tests = true, .late_fragment_tests = true },
-                .{ .depth_stencil_attachment_write = true },
-                .{ .depth = true },
-                1,
-                0,
-            },
-            LayoutTransitionInfo{
-                .null,
-                .undefined,
-                .color_attachment_optimal,
-                .{ .color_attachment_output = true },
-                .{ .color_attachment_write = true },
-                .{ .color_attachment_output = true },
-                .{ .color_attachment_write = true },
-                .{ .color = true },
-                1,
-                0,
-            },
+        self.gc.bufferBarriers(cmd_proxy, .{.{
+            self.shader_storage_buffers[(index + 1) % max_frames_in_flight],
+            vk.PipelineStageFlags2{ .vertex_attribute_input = true, .compute_shader = true },
+            vk.AccessFlags2{ .vertex_attribute_read = true, .shader_storage_read = true },
+            vk.PipelineStageFlags2{ .compute_shader = true },
+            vk.AccessFlags2{ .shader_storage_write = true },
+            0,
+            vk.WHOLE_SIZE,
+        }});
+
+        cmd_proxy.bindPipeline(.compute, self.gc.compute_pipeline);
+        cmd_proxy.bindDescriptorSets2(&vk.BindDescriptorSetsInfo{
+            .stage_flags = .{ .compute = true },
+            .layout = self.gc.compute_pipeline_layout,
+            .first_set = 0,
+            .descriptor_set_count = 1,
+            .p_descriptor_sets = &.{self.gc.compute_descriptor_sets[index]},
+        });
+        cmd_proxy.dispatch(particle_count / 256, 1, 1);
+
+        self.gc.bufferBarriers(cmd_proxy, .{.{
+            self.shader_storage_buffers[(index + 1) % max_frames_in_flight],
+            vk.PipelineStageFlags2{ .compute_shader = true },
+            vk.AccessFlags2{ .shader_storage_write = true },
+            vk.PipelineStageFlags2{ .vertex_attribute_input = true, .compute_shader = true },
+            vk.AccessFlags2{ .vertex_attribute_read = true, .shader_storage_read = true },
+            0,
+            vk.WHOLE_SIZE,
+        }});
+
+        try cmd_proxy.endCommandBuffer();
+    }
+
+    fn recordGraphicsCommandBuffer(self: *const Self, image: swapchain.SwapImage, index: u64) !void {
+        const cmd_proxy = self.graphics_cmd_buf_proxies[index];
+        try cmd_proxy.beginCommandBuffer(&vk.CommandBufferBeginInfo{
+            .flags = .{ .one_time_submit = true },
+        });
+
+        const transition_info = LayoutTransitionInfo{
+            image.handle,
+            .undefined,
+            .color_attachment_optimal,
+            .{ .color_attachment_output = true },
+            .{},
+            .{ .color_attachment_output = true },
+            .{ .color_attachment_write = true },
+            .{ .color = true },
+            1,
+            0,
         };
 
-        const color_attachment = if (self.sc.color_image_view == .null)
-            vk.RenderingAttachmentInfo{
-                .image_view = image.image_view,
-                .image_layout = .color_attachment_optimal,
-                .resolve_mode = .{},
-                .resolve_image_view = .null,
-                .resolve_image_layout = .color_attachment_optimal,
-                .load_op = .clear,
-                .store_op = .store,
-                .clear_value = .{ .color = .{ .float_32 = .{ 0, 0, 0, 0 } } },
-            }
-        else blk: {
-            @branchHint(.likely);
-            transition_infos[2][0] = self.sc.color_image.handle;
+        self.gc.transitionImageLayout(cmd_proxy, transition_info);
 
-            break :blk vk.RenderingAttachmentInfo{
-                .image_view = self.sc.color_image_view,
-                .image_layout = .color_attachment_optimal,
-                .resolve_mode = .{ .average = true },
-                .resolve_image_view = image.image_view,
-                .resolve_image_layout = .color_attachment_optimal,
-                .load_op = .clear,
-                .store_op = .dont_care,
-                .clear_value = .{ .color = .{ .float_32 = .{ 0, 0, 0, 0 } } },
-            };
-        };
-
-        self.gc.transitionImageLayouts(cmd_proxy, transition_infos);
-
-        const depth_attachment = vk.RenderingAttachmentInfo{
-            .image_view = self.sc.depth_image_view,
-            .image_layout = .depth_attachment_optimal,
+        const color_attachment = vk.RenderingAttachmentInfo{
+            .image_view = image.image_view,
+            .image_layout = .color_attachment_optimal,
             .resolve_mode = .{},
             .resolve_image_view = .null,
-            .resolve_image_layout = .undefined,
+            .resolve_image_layout = .color_attachment_optimal,
             .load_op = .clear,
-            .store_op = .dont_care,
-            .clear_value = .{ .depth_stencil = .{ .depth = 1, .stencil = 0 } },
+            .store_op = .store,
+            .clear_value = .{ .color = .{ .float_32 = .{ 0, 0, 0, 0 } } },
         };
 
         const render_info = vk.RenderingInfo{
-            .flags = .{ .contents_secondary_command_buffers = true },
             .render_area = .{
                 .offset = .{ .x = 0, .y = 0 },
                 .extent = self.sc.swapchain_extent,
@@ -925,7 +835,6 @@ pub const TutorialApp = struct {
             .view_mask = 0,
             .color_attachment_count = 1,
             .p_color_attachments = &.{color_attachment},
-            .p_depth_attachment = &depth_attachment,
         };
 
         {
@@ -944,7 +853,10 @@ pub const TutorialApp = struct {
                 .offset = .{ .x = 0, .y = 0 },
                 .extent = self.sc.swapchain_extent,
             }});
-            cmd_proxy.executeCommands(&.{self.secondary_cmd_bufs[index]});
+            cmd_proxy.bindPipeline(.graphics, self.gc.graphics_pipeline);
+            cmd_proxy.bindVertexBuffers(0, &.{self.shader_storage_buffers[index]}, &.{0});
+
+            cmd_proxy.draw(particle_count, 1, 0, 0);
         }
 
         self.gc.transitionImageLayout(cmd_proxy, .{
@@ -963,104 +875,130 @@ pub const TutorialApp = struct {
         try cmd_proxy.endCommandBuffer();
     }
 
-    fn recordSecondaryCommandBuffer(
-        cmd_bufs: []vk.CommandBufferProxy,
-        vertex_buffer: vk.Buffer,
-        instance_buffer: vk.Buffer,
-        index_buffer: vk.Buffer,
-        index_count: u32,
-        instance_count: u32,
-        pipeline: vk.Pipeline,
-        pipeline_layout: vk.PipelineLayout,
-        color_format: vk.Format,
-        depth_format: vk.Format,
-        samples: vk.SampleCountFlags,
-        descriptor_sets: []vk.DescriptorSet,
+    fn submitCommandBuffers(
+        self: *const Self,
+        cmd_buffers: []const vk.CommandBuffer,
+        waits: []const []const struct { vk.Semaphore, u64 },
+        signals: []const []const struct { vk.Semaphore, u64 },
+        fence: vk.Fence,
+        allocator: Allocator,
     ) !void {
-        const CommandBufferInheritanceChain = struct {
-            vk.CommandBufferInheritanceInfo,
-            vk.CommandBufferInheritanceRenderingInfo,
-            vk.CommandBufferInheritanceViewportScissorInfoNV,
-        };
+        const submit_infos = try allocator.alloc(vk.SubmitInfo2, cmd_buffers.len);
+        defer allocator.free(submit_infos);
 
-        var chain = CommandBufferInheritanceChain{
-            vk.CommandBufferInheritanceInfo{
-                .subpass = 0,
-                .occlusion_query_enable = .false,
-            },
-            vk.CommandBufferInheritanceRenderingInfo{
-                .view_mask = 0,
-                .color_attachment_count = 1,
-                .p_color_attachment_formats = &.{color_format},
-                .depth_attachment_format = depth_format,
-                .stencil_attachment_format = .undefined,
-                .rasterization_samples = samples,
-            },
-            vk.CommandBufferInheritanceViewportScissorInfoNV{
-                .viewport_scissor_2d = .true,
-                .viewport_depth_count = 1,
-                .p_viewport_depths = &vk.Viewport{
-                    .x = 0,
-                    .y = 0,
-                    .width = 0,
-                    .height = 0,
-                    .min_depth = 0,
-                    .max_depth = 1,
-                },
-            },
-        };
+        const command_buffer_infos = try allocator.alloc(vk.CommandBufferSubmitInfo, cmd_buffers.len);
+        defer allocator.free(command_buffer_infos);
 
-        util.chain_tuple(&chain);
-
-        for (cmd_bufs, descriptor_sets) |cmd_buf, set| {
-            try cmd_buf.beginCommandBuffer(&vk.CommandBufferBeginInfo{
-                .flags = .{ .simultaneous_use = true, .render_pass_continue = true },
-                .p_inheritance_info = &chain[0],
-            });
-
-            cmd_buf.bindPipeline(.graphics, pipeline);
-            cmd_buf.bindVertexBuffers(0, &.{vertex_buffer}, &.{0});
-            cmd_buf.bindVertexBuffers(1, &.{instance_buffer}, &.{0});
-            cmd_buf.bindIndexBuffer(index_buffer, 0, .uint32);
-
-            cmd_buf.bindDescriptorSets(.graphics, pipeline_layout, 0, &.{set}, null);
-
-            cmd_buf.drawIndexed(index_count, instance_count, 0, 0, 0);
-
-            try cmd_buf.endCommandBuffer();
+        @memset(submit_infos, .{});
+        defer {
+            for (submit_infos, 0..) |info, i| {
+                if (info.p_wait_semaphore_infos) |wait_info| {
+                    allocator.free(wait_info[0..(waits[i].len + signals[i].len)]);
+                }
+            }
         }
+
+        for (submit_infos, command_buffer_infos, cmd_buffers, waits, signals) |*submit_info, *command_buffer_info, command_buffer, wait, signal| {
+            command_buffer_info.* = vk.CommandBufferSubmitInfo{
+                .command_buffer = command_buffer,
+                .device_mask = 1,
+            };
+
+            const semaphore_infos = try allocator.alloc(vk.SemaphoreSubmitInfo, wait.len + signal.len);
+
+            for (semaphore_infos[0..wait.len], wait) |*semaphore_info, sema| {
+                semaphore_info.* = vk.SemaphoreSubmitInfo{
+                    .semaphore = sema[0],
+                    .value = sema[1],
+                    .stage_mask = .{ .vertex_input = true },
+                    .device_index = 1,
+                };
+            }
+
+            for (semaphore_infos[wait.len..], signal) |*semaphore_info, sema| {
+                semaphore_info.* = vk.SemaphoreSubmitInfo{
+                    .semaphore = sema[0],
+                    .value = sema[1],
+                    .stage_mask = .{ .color_attachment_output = true },
+                    .device_index = 1,
+                };
+            }
+
+            submit_info.* = vk.SubmitInfo2{
+                .wait_semaphore_info_count = @intCast(wait.len),
+                .p_wait_semaphore_infos = semaphore_infos.ptr,
+                .command_buffer_info_count = 1,
+                .p_command_buffer_infos = @ptrCast(command_buffer_info),
+                .signal_semaphore_info_count = @intCast(signal.len),
+                .p_signal_semaphore_infos = semaphore_infos[wait.len..].ptr,
+            };
+        }
+
+        try self.gc.submitGraphicsQueues(submit_infos, fence);
     }
 
-    fn submitFrame(self: *const Self, semaphore: vk.Semaphore, index: usize) !void {
+    fn submitCompute(self: *const Self, command_buffer: vk.CommandBuffer, semaphore: vk.Semaphore, wait_value: u64, signal_value: u64) !void {
         const command_buffer_info = vk.CommandBufferSubmitInfo{
-            .command_buffer = self.primary_cmd_bufs[index],
+            .command_buffer = command_buffer,
             .device_mask = 1,
         };
         const wait_semaphore_info = vk.SemaphoreSubmitInfo{
-            .semaphore = self.sc.present_complete_semaphores[index],
-            .value = 1,
-            .stage_mask = .{ .color_attachment_output = true },
+            .semaphore = self.timeline_semaphore,
+            .value = wait_value,
+            .stage_mask = .{ .vertex_input = true },
             .device_index = 1,
         };
         const signal_semaphore_info = vk.SemaphoreSubmitInfo{
             .semaphore = semaphore,
-            .value = 1,
+            .value = signal_value,
             .stage_mask = .{ .color_attachment_output = true },
             .device_index = 1,
         };
 
         try self.gc.submitGraphicsQueue(
             command_buffer_info,
-            wait_semaphore_info,
-            signal_semaphore_info,
-            self.draw_fences[index],
+            &.{wait_semaphore_info},
+            &.{signal_semaphore_info},
+            .null,
         );
     }
 
-    fn deinitFences(self: *const Self) void {
-        for (self.draw_fences) |fence| {
-            self.gc.device.destroyFence(fence, null);
-        }
+    fn submitFrame(
+        self: *const Self,
+        command_buffer: vk.CommandBuffer,
+        binary_semaphore: vk.Semaphore,
+        timeline_semaphore: vk.Semaphore,
+        wait_value: u64,
+        signal_value: u64,
+    ) !void {
+        const command_buffer_info = vk.CommandBufferSubmitInfo{
+            .command_buffer = command_buffer,
+            .device_mask = 1,
+        };
+        const wait_semaphore_info = vk.SemaphoreSubmitInfo{
+            .semaphore = self.timeline_semaphore,
+            .value = wait_value,
+            .stage_mask = .{ .vertex_input = true },
+            .device_index = 1,
+        };
+        const signal_semaphore_infos = [_]vk.SemaphoreSubmitInfo{ .{
+            .semaphore = timeline_semaphore,
+            .value = signal_value,
+            .stage_mask = .{ .color_attachment_output = true },
+            .device_index = 1,
+        }, .{
+            .semaphore = binary_semaphore,
+            .value = 1,
+            .stage_mask = .{ .color_attachment_output = true },
+            .device_index = 1,
+        } };
+
+        try self.gc.submitGraphicsQueue(
+            command_buffer_info,
+            &.{wait_semaphore_info},
+            &signal_semaphore_infos,
+            .null,
+        );
     }
 
     fn deinitGlfw(self: *const Self) void {

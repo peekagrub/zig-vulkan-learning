@@ -308,3 +308,6 @@ pub fn windowShouldClose(window: *Window) bool {
     return glfwWindowShouldClose(window) == .True;
 }
 extern fn glfwWindowShouldClose(window: *Window) Bool;
+
+pub const getTime = glfwGetTime;
+extern fn glfwGetTime() f64;
